@@ -7,52 +7,62 @@ use crate::ui::*;
 use gpui_kit::component::input::{Input, InputState};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-#[derive(Clone, Copy, PartialEq)]
-enum Kind {
-    All,
-    Videos,
-    Shorts,
-    Live,
-}
-
 pub struct FeedPage {
     videos: Vec<VideoItem>,
     profile: Option<i64>,
-    kind: Kind,
     refreshing: bool,
     progress: Arc<(AtomicUsize, AtomicUsize)>,
-    scroll: ScrollHandle,
+    scroll: PageScrollHandle,
     last_updated: Option<i64>,
     shown: usize,
+    /// next page of the account feed, fetched when the list is scrolled to its end
+    cont: Option<String>,
+    loading_more: bool,
 }
+
+/// How often an open Subscriptions page fetches the feed again.
+const AUTO_REFRESH: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 impl FeedPage {
     pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut s = Self {
             videos: Vec::new(),
             profile: None,
-            kind: Kind::All,
             refreshing: false,
             progress: Arc::new((AtomicUsize::new(0), AtomicUsize::new(0))),
-            scroll: ScrollHandle::new(),
+            scroll: PageScrollHandle::default(),
             last_updated: None,
             shown: 60,
+            cont: None,
+            loading_more: false,
         };
         s.load_cached();
         let stale = s.last_updated.map(|t| crate::api::json::now() - t > 30 * 60).unwrap_or(true);
         if crate::api::auth::signed_in() || (stale && !store::subscriptions().is_empty()) {
             s.refresh(cx);
         }
+        // an open page keeps itself current (the app starts here and may stay open for hours)
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(AUTO_REFRESH).await;
+            if this.update(cx, |t, cx| t.refresh(cx)).is_err() {
+                break;
+            }
+        })
+        .detach();
         s
     }
 
+    fn account(&self) -> bool {
+        crate::api::auth::signed_in() && self.profile.is_none()
+    }
+
     fn filter(&self) -> Option<Vec<String>> {
-        self.profile.and_then(|id| store::profiles().into_iter().find(|p| p.id == id).map(|p| p.channels))
+        self.profile.and_then(|id| store::profiles().iter().find(|p| p.id == id).map(|p| p.channels.clone()))
     }
 
     fn load_cached(&mut self) {
         let f = self.filter();
-        let (v, at) = crate::feed::cached_feed(f.as_deref());
+        let (v, at) = if self.account() { crate::feed::cached_account_feed() } else { crate::feed::cached_feed(f.as_deref()) };
         self.videos = v;
         self.last_updated = at;
     }
@@ -64,7 +74,7 @@ impl FeedPage {
         self.refreshing = true;
         self.progress.0.store(0, Ordering::SeqCst);
         let filter = self.filter();
-        let account = crate::api::auth::signed_in() && filter.is_none();
+        let account = self.account();
         self.progress.1.store(if account { 0 } else { store::subscriptions().len() }, Ordering::SeqCst);
         let prog = self.progress.clone();
         // UI ticker for progress
@@ -87,20 +97,24 @@ impl FeedPage {
             let res = blocking(move || {
                 // signed in: the account's own subscriptions feed, one request instead of one per channel
                 if account {
-                    if let Ok(v) = crate::api::auth::subscriptions_videos(4) {
+                    if let Ok((mut v, cont)) = crate::api::auth::subscriptions_videos(4) {
                         if !v.is_empty() {
-                            return (v, 0);
+                            crate::feed::sort_feed(&mut v);
+                            crate::feed::save_account_feed(&v);
+                            return (v, 0, cont);
                         }
                     }
                 }
-                crate::feed::refresh(filter, move |d, t| {
+                let (v, failed) = crate::feed::refresh(filter, move |d, t| {
                     prog.0.store(d, Ordering::SeqCst);
                     prog.1.store(t, Ordering::SeqCst);
-                })
+                });
+                (v, failed, None)
             })
             .await;
             let _ = this.update(cx, |this, cx| {
                 this.refreshing = false;
+                this.cont = res.2;
                 this.videos = res.0;
                 this.last_updated = Some(crate::api::json::now());
                 if res.1 > 0 {
@@ -114,6 +128,29 @@ impl FeedPage {
     }
 }
 
+impl FeedPage {
+    /// Older videos of the account feed, one page per scroll to the end (like youtube.com).
+    fn load_more(&mut self, cx: &mut Context<Self>) {
+        let Some(tok) = self.cont.clone() else {
+            self.loading_more = false;
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let res = blocking(move || crate::api::auth::browse_continue(&tok)).await;
+            let _ = this.update(cx, |this, cx| {
+                this.loading_more = false;
+                if let Ok(mut page) = res {
+                    this.cont = page.continuation.take();
+                    this.videos.extend(crate::api::auth::page_videos(page));
+                    crate::feed::sort_feed(&mut this.videos);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
 impl Render for FeedPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = pal(cx);
@@ -121,6 +158,8 @@ impl Render for FeedPage {
         if near_bottom(&self.scroll, 800.0) && self.shown < self.videos.len() {
             self.shown += 60;
         }
+        let more = self.cont.is_some() && self.shown >= self.videos.len();
+        maybe_load_more(&self.scroll, &mut self.loading_more, more, cx, |this, cx| this.load_more(cx));
         let width = content_width(cx);
         let (_, card_w) = grid_columns(width, 300.0);
         if store::subscriptions().is_empty() && !crate::api::auth::signed_in() {
@@ -147,21 +186,11 @@ impl Render for FeedPage {
             t.load_cached();
             cx.notify();
         })));
-        for pr in &profiles {
+        for pr in profiles.iter() {
             let id = pr.id;
             bar = bar.child(chip(SharedString::from(format!("pf-{id}")), pr.name.clone(), self.profile == Some(id), cx).on_click(cx.listener(move |t, _, _, cx| {
                 t.profile = Some(id);
                 t.load_cached();
-                cx.notify();
-            })));
-        }
-        bar = bar.child(div().w(px(1.)).h_6().bg(p.border).mx_2());
-        for (k, l) in [(Kind::All, "All"), (Kind::Videos, "Videos"), (Kind::Shorts, "Shorts"), (Kind::Live, "Live")] {
-            if k == Kind::Shorts && s.hide_shorts {
-                continue;
-            }
-            bar = bar.child(chip(SharedString::from(format!("k-{l}")), l, self.kind == k, cx).on_click(cx.listener(move |t, _, _, cx| {
-                t.kind = k;
                 cx.notify();
             })));
         }
@@ -172,7 +201,7 @@ impl Render for FeedPage {
             .justify_between()
             .gap_4()
             .pb_4()
-            .child(bar)
+            .when(!profiles.is_empty(), |d| d.child(bar))
             .child(
                 div()
                     .flex()
@@ -181,7 +210,7 @@ impl Render for FeedPage {
                     .when_some(self.last_updated.filter(|_| !self.refreshing), |d, t| d.child(div().text_xs().text_color(p.text2).child(format!("Updated {}", crate::api::json::relative_from_ts(t)))))
                     .when(self.refreshing, |d| d.child(div().text_xs().text_color(p.text2).child(if total == 0 { "Refreshing…".to_string() } else { format!("Refreshing {done}/{total}…") })))
                     .child(
-                        pill("hide-watched", Some(if s.hide_watched_in_feed { "eye-off" } else { "eye" }), if s.hide_watched_in_feed { "Watched hidden" } else { "Hide watched" }, cx).on_click(|_, _, cx| {
+                        pill("hide-watched", Some(if s.hide_watched_in_feed { "eye-off" } else { "eye" }), if s.hide_watched_in_feed { "Completed hidden" } else { "Hide completed" }, cx).on_click(|_, _, cx| {
                             store::update_settings(|s| s.hide_watched_in_feed ^= true);
                             cx.refresh_windows();
                         }),
@@ -189,32 +218,22 @@ impl Render for FeedPage {
                     .child(pill("refresh", Some("refresh-cw"), "Refresh", cx).on_click(cx.listener(|t, _, _, cx| t.refresh(cx))))
                     .child(pill("manage", Some("users"), "Manage", cx).on_click(|_, window, cx| navigate(Route::Channels, window, cx))),
             );
-        let kind = self.kind;
         let vids: Vec<&VideoItem> = self
             .videos
             .iter()
             .filter(|v| !store::is_filtered(v, &s))
-            .filter(|v| !(s.hide_watched_in_feed && is_watched(&v.id, cx)))
-            .filter(|v| match kind {
-                Kind::All => true,
-                Kind::Videos => !v.is_short && !v.is_live,
-                Kind::Shorts => v.is_short,
-                Kind::Live => v.is_live || v.is_upcoming,
-            })
+            .filter(|v| !(s.hide_watched_in_feed && is_fully_watched(&v.id, cx)))
             .collect();
         let total_vids = vids.len();
         let body: AnyElement = if vids.is_empty() && self.refreshing {
             spinner(cx).into_any_element()
         } else if vids.is_empty() {
             empty_state("inbox", "No videos", "", cx).into_any_element()
-        } else if kind == Kind::Shorts {
-            let (_, w) = grid_columns(width, 200.0);
-            grid(vids.iter().take(self.shown).map(|v| shorts_card(v, w, cx)).collect(), width).into_any_element()
         } else {
             // group by day buckets like YouTube
             let now = crate::api::json::now();
-            let bucket = |ts: Option<i64>| -> &'static str {
-                let d = ts.map(|t| now - t).unwrap_or(i64::MAX);
+            let bucket = |v: &VideoItem| -> &'static str {
+                let d = if v.is_live { 0 } else { v.published_ts.map(|t| now - t).unwrap_or(i64::MAX) };
                 if d < 86400 {
                     "Today"
                 } else if d < 2 * 86400 {
@@ -231,20 +250,19 @@ impl Render for FeedPage {
             let mut cur: Option<&str> = None;
             let mut group: Vec<AnyElement> = Vec::new();
             for v in vids.iter().take(self.shown) {
-                let b = bucket(v.published_ts);
+                let b = bucket(v);
                 if cur != Some(b) {
                     if let Some(c) = cur {
                         col = col.child(div().flex().flex_col().gap_4().child(section_title(c, cx)).child(grid(std::mem::take(&mut group), width)));
                     }
                     cur = Some(b);
                 }
-                let v2 = (*v).clone();
-                group.push(video_card(&v2, card_w, true, cx));
+                group.push(video_card(v, card_w, true, cx));
             }
             if let Some(c) = cur {
                 col = col.child(div().flex().flex_col().gap_4().child(section_title(c, cx)).child(grid(group, width)));
             }
-            if self.shown < total_vids {
+            if self.shown < total_vids || self.loading_more {
                 col = col.child(spinner(cx));
             }
             col.into_any_element()
@@ -257,7 +275,7 @@ impl Render for FeedPage {
 
 pub struct ChannelsPage {
     filter: Entity<InputState>,
-    scroll: ScrollHandle,
+    scroll: PageScrollHandle,
     profile: Option<i64>,
 }
 
@@ -265,7 +283,7 @@ impl ChannelsPage {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter channels"));
         cx.observe(&filter, |_, _, cx| cx.notify()).detach();
-        Self { filter, scroll: ScrollHandle::new(), profile: None }
+        Self { filter, scroll: PageScrollHandle::default(), profile: None }
     }
 }
 
@@ -273,14 +291,14 @@ impl Render for ChannelsPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = pal(cx);
         let q = self.filter.read(cx).value().to_lowercase();
-        let subs: Vec<store::Subscription> = store::subscriptions().into_iter().filter(|s| q.is_empty() || s.name.to_lowercase().contains(&q)).collect();
+        let subs: Vec<store::Subscription> = store::subscriptions().iter().filter(|s| q.is_empty() || s.name.to_lowercase().contains(&q)).cloned().collect();
         let profiles = store::profiles();
         let cur_profile = self.profile.and_then(|id| profiles.iter().find(|p| p.id == id).cloned());
         let mut pbar = div().flex().items_center().gap_2().flex_wrap().child(chip("mp-none", "All", self.profile.is_none(), cx).on_click(cx.listener(|t, _, _, cx| {
             t.profile = None;
             cx.notify();
         })));
-        for pr in &profiles {
+        for pr in profiles.iter() {
             let id = pr.id;
             pbar = pbar.child(
                 chip(SharedString::from(format!("mp-{id}")), format!("{} ({})", pr.name, pr.channels.len()), self.profile == Some(id), cx).on_click(cx.listener(move |t, _, _, cx| {
@@ -327,7 +345,7 @@ impl Render for ChannelsPage {
                     .gap_4()
                     .px_3()
                     .py_2()
-                    .rounded_lg()
+                    .rounded_sm()
                     .hover(move |st| st.bg(p.surface))
                     .child(avatar(s.avatar.as_deref(), px(48.), &s.name, cx))
                     .child(
@@ -352,7 +370,7 @@ impl Render for ChannelsPage {
                     .child(
                         icon_button(SharedString::from(format!("mpm-{}", s.channel_id)), "ellipsis-vertical", cx).on_click(move |ev, window, cx| {
                             let mut items = Vec::new();
-                            for pr in store::profiles() {
+                            for pr in store::profiles().iter().cloned() {
                                 let member = pr.channels.contains(&cid2);
                                 let c = cid2.clone();
                                 items.push(MenuItem::new(if member { "square-check" } else { "square" }, format!("Profile: {}", pr.name), move |_, cx| {
@@ -386,7 +404,7 @@ impl Render for ChannelsPage {
                             .items_center()
                             .justify_between()
                             .child(section_title(format!("Subscriptions ({})", store::subscriptions().len()), cx))
-                            .child(div().w(px(260.)).px_3().py_1().rounded_full().border_1().border_color(p.border).child(Input::new(&self.filter).appearance(false).cleanable(true))),
+                            .child(div().w(px(260.)).px_3().py_1().rounded_sm().border_1().border_color(p.border).bg(p.bg).child(Input::new(&self.filter).appearance(false).cleanable(true))),
                     )
                     .child(pbar)
                     .child(list),

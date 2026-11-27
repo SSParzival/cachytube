@@ -176,6 +176,200 @@ pub fn ryd_votes(video_id: &str) -> Result<Votes> {
     })
 }
 
+// ───────────────────────── Original (untranslated) titles ─────────────────────────
+
+const ORIGINAL_TITLE_MEM_CAP: usize = 2000;
+
+fn original_title_mem() -> &'static Mutex<HashMap<String, Option<String>>> {
+    static C: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+fn mem_insert_original(video_id: &str, title: Option<String>) {
+    let mut cache = original_title_mem().lock();
+    if cache.len() >= ORIGINAL_TITLE_MEM_CAP && !cache.contains_key(video_id) {
+        // Drop half the cache cleanly to keep memory strictly bounded.
+        let drop_n = ORIGINAL_TITLE_MEM_CAP / 2;
+        let keys: Vec<String> = cache.keys().take(drop_n).cloned().collect();
+        for k in keys {
+            cache.remove(&k);
+        }
+    }
+    cache.insert(video_id.to_string(), title);
+    drop(cache);
+    db_title_misses().lock().remove(video_id);
+}
+
+/// Seeds the original-title cache from a source guaranteed to be untranslated (e.g. RSS XML).
+pub fn seed_original_title(video_id: &str, title: &str) {
+    let t = title.trim();
+    if video_id.is_empty() || t.is_empty() {
+        return;
+    }
+    mem_insert_original(video_id, Some(t.to_string()));
+    crate::store::original_title_put(video_id, t);
+}
+
+/// Non-blocking cache lookup for a video's original untranslated title.
+/// Returns `Some(Some(title))` on hit, `Some(None)` on negative hit (oEmbed refused),
+/// or `None` when not yet resolved.
+pub fn original_title_cached(video_id: &str) -> Option<Option<String>> {
+    if video_id.is_empty() {
+        return Some(None);
+    }
+    if let Some(hit) = original_title_mem().lock().get(video_id).cloned() {
+        return Some(hit);
+    }
+    // cards ask on every frame until a title resolves: look in the database once
+    if db_title_misses().lock().contains(video_id) {
+        return None;
+    }
+    if let Some(persisted) = crate::store::original_title_get(video_id) {
+        mem_insert_original(video_id, Some(persisted.clone()));
+        return Some(Some(persisted));
+    }
+    let mut misses = db_title_misses().lock();
+    if misses.len() >= ORIGINAL_TITLE_MEM_CAP {
+        misses.clear();
+    }
+    misses.insert(video_id.to_string());
+    None
+}
+
+/// Videos whose original title isn't in the database (titles found later go to memory first).
+fn db_title_misses() -> &'static Mutex<std::collections::HashSet<String>> {
+    static M: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// Extracts the original title from YouTube's public stateless oEmbed payload.
+pub(crate) fn parse_oembed_title(v: &Value) -> Option<String> {
+    v.get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+}
+
+/// Builds the stateless oEmbed URL for a YouTube video ID.
+pub(crate) fn oembed_url(video_id: &str) -> String {
+    format!(
+        "https://www.youtube.com/oembed?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D{}&format=json",
+        http::urlencode(video_id)
+    )
+}
+
+/// Fetches a video's original creator-uploaded title via YouTube's stateless oEmbed API
+/// (no account cookies, no Authorization, no Accept-Language), completely bypassing
+/// YouTube's account-based / `hl`-based automatic title translation.
+pub fn fetch_oembed_title(video_id: &str) -> Result<Option<String>> {
+    let url = oembed_url(video_id);
+    let (status, v) = http::get_json_status(&url)?;
+    match status {
+        200..=299 => Ok(parse_oembed_title(&v)),
+        // Embedding disabled, private, or removed: negative-cache so we don't retry in a loop.
+        400 | 401 | 403 | 404 => Ok(None),
+        _ => anyhow::bail!("oEmbed HTTP {status}"),
+    }
+}
+
+/// Synchronously resolves and caches the original untranslated title for `video_id`.
+pub fn resolve_original_title(video_id: &str) -> Option<String> {
+    if let Some(cached) = original_title_cached(video_id) {
+        return cached;
+    }
+    match fetch_oembed_title(video_id) {
+        Ok(Some(title)) => {
+            mem_insert_original(video_id, Some(title.clone()));
+            crate::store::original_title_put(video_id, &title);
+            Some(title)
+        }
+        Ok(None) => {
+            mem_insert_original(video_id, None);
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+struct TitleWorkerPool {
+    queue: Mutex<TitleQueue>,
+    cv: parking_lot::Condvar,
+}
+
+#[derive(Default)]
+struct TitleQueue {
+    ids: std::collections::VecDeque<String>,
+    pending: std::collections::HashSet<String>,
+    notify: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+}
+
+fn title_pool() -> &'static TitleWorkerPool {
+    static POOL: OnceLock<TitleWorkerPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let pool = TitleWorkerPool {
+            queue: Mutex::new(TitleQueue::default()),
+            cv: parking_lot::Condvar::new(),
+        };
+        // Static reference via leaked Box or init-once threads referencing POOL:
+        pool
+    })
+}
+
+fn ensure_title_workers() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        const WORKERS: usize = 4;
+        for idx in 0..WORKERS {
+            let _ = std::thread::Builder::new()
+                .name(format!("orig-title-{idx}"))
+                .spawn(|| {
+                    let pool = title_pool();
+                    loop {
+                        let (id, cb) = {
+                            let mut q = pool.queue.lock();
+                            while q.ids.is_empty() {
+                                pool.cv.wait(&mut q);
+                            }
+                            let id = q.ids.pop_front().unwrap();
+                            (id, q.notify.clone())
+                        };
+                        let resolved = resolve_original_title(&id);
+                        {
+                            let mut q = pool.queue.lock();
+                            q.pending.remove(&id);
+                        }
+                        if resolved.is_some() {
+                            if let Some(cb) = cb {
+                                cb();
+                            }
+                        }
+                    }
+                });
+        }
+    });
+}
+
+/// Queues a video ID for background original-title resolution on a fixed 4-thread pool.
+/// Deduplicates in-flight IDs and invokes `on_ready` when a new title is resolved.
+pub fn enqueue_original_title(video_id: &str, on_ready: std::sync::Arc<dyn Fn() + Send + Sync>) {
+    if video_id.is_empty() || original_title_cached(video_id).is_some() {
+        return;
+    }
+    ensure_title_workers();
+    let pool = title_pool();
+    let mut q = pool.queue.lock();
+    q.notify = Some(on_ready);
+    // Drop-newest above cap so top visible cards are resolved first instead of starving them.
+    if q.ids.len() >= 256 {
+        return;
+    }
+    if q.pending.insert(video_id.to_string()) {
+        q.ids.push_back(video_id.to_string());
+        pool.cv.notify_one();
+    }
+}
+
 // ───────────────────────── RSS ─────────────────────────
 
 /// Fetches a channel's latest uploads via RSS (fast, light, 15 items).
@@ -208,8 +402,10 @@ pub fn channel_rss(channel_id: &str) -> Result<(String, Vec<VideoItem>)> {
         let published = tag(entry, "published").and_then(|p| parse_iso8601(&p));
         let views = attr(entry, "media:statistics", "views").and_then(|v| v.parse::<u64>().ok());
         let link = attr(entry, "link", "href").unwrap_or_default();
+        let title = tag(entry, "title").unwrap_or_default();
+        seed_original_title(&id, &title);
         out.push(VideoItem {
-            title: tag(entry, "title").unwrap_or_default(),
+            title,
             channel_name: channel_name.clone(),
             channel_id: Some(channel_id.to_string()),
             thumbnail: format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"),
@@ -241,6 +437,44 @@ pub fn parse_iso8601(s: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oembed_url_and_title_parsing_preserve_original_unicode() {
+        let url = oembed_url("dQw4w9WgXcQ");
+        assert_eq!(
+            url,
+            "https://www.youtube.com/oembed?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3DdQw4w9WgXcQ&format=json"
+        );
+        let spanish = serde_json::json!({
+            "title": "Cómo compilar Linux desde cero — ¡Guía completa en Español!",
+            "author_name": "Canal ES"
+        });
+        assert_eq!(
+            parse_oembed_title(&spanish).as_deref(),
+            Some("Cómo compilar Linux desde cero — ¡Guía completa en Español!")
+        );
+        assert_eq!(parse_oembed_title(&serde_json::json!({ "title": "   " })), None);
+        assert_eq!(parse_oembed_title(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn original_title_cache_seeds_persists_and_reloads_from_sqlite() {
+        crate::store::init();
+        let id = "origTestEs01";
+        let title = "Título Original en Español (Sin Traducir)";
+        seed_original_title(id, title);
+        assert_eq!(original_title_cached(id), Some(Some(title.to_string())));
+
+        // Evict from in-memory map to verify SQLite fallback reloads it cleanly.
+        original_title_mem().lock().remove(id);
+        assert_eq!(original_title_cached(id), Some(Some(title.to_string())));
+
+        // Negative cache entry returns Some(None) without hitting SQLite or network.
+        let neg_id = "origTestNeg01";
+        mem_insert_original(neg_id, None);
+        assert_eq!(original_title_cached(neg_id), Some(None));
+    }
+
     #[test]
     #[ignore]
     fn live_services() {

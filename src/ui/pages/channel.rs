@@ -14,7 +14,7 @@ pub struct ChannelPage {
     tab_items: Load<Vec<Item>>,
     continuation: Option<String>,
     loading_more: bool,
-    scroll: ScrollHandle,
+    scroll: PageScrollHandle,
     search: Entity<InputState>,
     searching: Option<String>,
     serial: u64,
@@ -30,7 +30,7 @@ struct ChannelPage0 {
     tabs: Vec<ChannelTab>,
 }
 
-const WANTED_TABS: &[&str] = &["Home", "Videos", "Shorts", "Live", "Podcasts", "Releases", "Playlists", "Courses", "Shows"];
+const WANTED_TABS: &[&str] = &["Home", "Videos", "Live", "Podcasts", "Releases", "Playlists", "Courses", "Shows"];
 
 impl ChannelPage {
     pub fn new(id: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -50,7 +50,7 @@ impl ChannelPage {
             tab_items: Load::Loading,
             continuation: None,
             loading_more: false,
-            scroll: ScrollHandle::new(),
+            scroll: PageScrollHandle::default(),
             search,
             searching: None,
             serial: 0,
@@ -63,17 +63,20 @@ impl ChannelPage {
 
     fn load(&mut self, cx: &mut Context<Self>) {
         let id = self.id.clone();
+        let page_id = cx.entity_id();
         cx.spawn(async move |this, cx| {
             // Videos tab first (most useful), header comes with it
             let res = blocking(move || innertube::channel(&id, Some(crate::feed::VIDEOS_TAB))).await;
             let _ = this.update(cx, |this, cx| {
                 match res {
                     Ok(cp) => {
+                        if !cp.info.name.is_empty() {
+                            crate::ui::app::set_tab_title_for_page(page_id, cp.info.name.clone(), cx);
+                        }
                         let tabs: Vec<ChannelTab> = cp
                             .tabs
                             .into_iter()
                             .filter(|t| WANTED_TABS.contains(&t.title.as_str()))
-                            .filter(|t| !(store::settings_snapshot().hide_shorts && t.title == "Shorts"))
                             .collect();
                         this.tab = tabs.iter().position(|t| t.title == "Videos").unwrap_or(0);
                         this.tab_items = Load::Ready(cp.page.items);
@@ -205,7 +208,7 @@ impl Render for ChannelPage {
             .flex_col()
             .gap_4()
             .when_some(d.banner.clone(), |el, b| {
-                el.child(div().w_full().h(width / 6.2).rounded_2xl().overflow_hidden().bg(p.surface).child(img(SharedString::from(b)).size_full().object_fit(ObjectFit::Cover)))
+                el.child(div().w_full().h(width / 6.2).rounded_sm().overflow_hidden().bg(p.surface).child(img(SharedString::from(b)).size_full().object_fit(ObjectFit::Cover)))
             })
             .child(
                 div()
@@ -220,14 +223,18 @@ impl Render for ChannelPage {
                             .flex_col()
                             .gap_2()
                             .flex_1()
-                            .child(div().text_3xl().font_weight(FontWeight::BOLD).text_color(p.text).child(d.info.name.clone()))
+                            .child(div().text_3xl().font_weight(FontWeight::BOLD).text_color(p.text).child(selectable_text("ch-name", d.info.name.clone(), cx)))
                             .child(
                                 div().text_sm().text_color(p.text2).child(
-                                    [d.info.handle.clone(), d.info.subscribers_text.clone(), d.info.video_count_text.clone()]
-                                        .into_iter()
-                                        .flatten()
-                                        .collect::<Vec<_>>()
-                                        .join(" • "),
+                                    selectable_text(
+                                        "ch-meta",
+                                        [d.info.handle.clone(), d.info.subscribers_text.clone(), d.info.video_count_text.clone()]
+                                            .into_iter()
+                                            .flatten()
+                                            .collect::<Vec<_>>()
+                                            .join(" • "),
+                                        cx,
+                                    ),
                                 ),
                             )
                             .when_some(d.info.description.clone().filter(|x| !x.trim().is_empty()), |el, desc| {
@@ -244,7 +251,7 @@ impl Render for ChannelPage {
                                         .child(div().text_sm().text_color(p.text2).child(if open || !long {
                                             rich_text("ch-about", desc.trim().to_string(), cx)
                                         } else {
-                                            div().child(short.unwrap_or_default()).into_any_element()
+                                            selectable_text("ch-about-short", short.unwrap_or_default(), cx)
                                         }))
                                         .when(long, |d| {
                                             d.child(
@@ -279,7 +286,7 @@ impl Render for ChannelPage {
                                                 copy_to_clipboard(format!("https://www.youtube.com/channel/{}", info.id), cx)
                                             }),
                                             MenuItem::new("globe", "Open on YouTube", move |_, _| {
-                                                let _ = open::that(format!("https://www.youtube.com/channel/{id}"));
+                                                let _ = open::that(format!("https://www.youtube.com/channel/{id}#cachytube-browser"));
                                             }),
                                         ];
                                         if blocked {
@@ -347,11 +354,8 @@ impl Render for ChannelPage {
                     .collect();
                 if items.is_empty() {
                     empty_state("video-off", "This channel has no content here", "", cx).into_any_element()
-                } else if tab_title == "Shorts" && self.searching.is_none() {
-                    let (_, w) = grid_columns(width, 200.0);
-                    grid(items.iter().filter_map(|i| i.as_video()).map(|v| shorts_card(v, w, cx)).collect(), width).into_any_element()
                 } else {
-                    let (_, w) = grid_columns(width, 280.0);
+                    let (_, w) = if tab_title == "Videos" { grid_columns_fixed(width, 280.0, store::settings_snapshot().channel_grid_columns) } else { grid_columns(width, 280.0) };
                     let mut col = div().flex().flex_col().gap_6().child(grid(items.iter().map(|i| grid_item(i, w, tab_title == "Home" || self.searching.is_some(), cx)).collect(), width));
                     if self.loading_more {
                         col = col.child(spinner(cx));

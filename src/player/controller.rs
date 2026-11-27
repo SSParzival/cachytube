@@ -14,6 +14,9 @@ pub enum PlayerEvent {
     Loaded,
     /// average colour of the picture changed (ambient mode)
     Ambient,
+    /// a new video frame: only the player views redraw. A plain notify would also
+    /// re-render every view that reads the player while rendering (pages, tabs).
+    Frame,
 }
 
 pub struct Player {
@@ -37,6 +40,8 @@ pub struct Player {
     pub muted: bool,
     pub speed: f64,
     pub eof: bool,
+    /// a seek mpv hasn't finished: (target, when it was asked for)
+    seek_target: Option<(f64, std::time::Instant)>,
     pub frame: Option<Arc<RenderImage>>,
     old_frames: Vec<Arc<RenderImage>>,
     pub video_size: (f64, f64),
@@ -65,6 +70,21 @@ pub struct Player {
     pub audio_track: Option<String>,
     /// "Stats for nerds" overlay
     pub show_stats: bool,
+    /// True once this video has actually been played/activated (prevents preloaded background tabs from polluting watch history)
+    history_recorded: bool,
+    /// True while parked in an inactive tab (uses compact demuxer buffer limits)
+    background_mode: bool,
+    /// Parked while playing (or preloaded in a background tab): resume once shown again
+    resume_on_activate: bool,
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        // Never run Mpv::drop (thread joins + mpv_terminate_destroy) on the UI thread.
+        if let Some(m) = self.mpv.take() {
+            crate::mem::drop_off_thread(m);
+        }
+    }
 }
 
 impl EventEmitter<PlayerEvent> for Player {}
@@ -72,13 +92,247 @@ impl EventEmitter<PlayerEvent> for Player {}
 pub struct PlayerHandle(pub Entity<Player>);
 impl Global for PlayerHandle {}
 
+#[derive(Default)]
+struct PlayerPool(Vec<WeakEntity<Player>>);
+impl Global for PlayerPool {}
+
+#[derive(Default)]
+struct PendingQueue(Option<(Vec<VideoItem>, usize)>);
+impl Global for PendingQueue {}
+
+pub fn set_pending_queue(queue: Vec<VideoItem>, pos: usize, cx: &mut App) {
+    cx.set_global(PendingQueue(Some((queue, pos))));
+}
+
+pub fn take_pending_queue(video_id: &str, cx: &mut App) -> Option<(Vec<VideoItem>, usize)> {
+    let g = cx.try_global::<PendingQueue>()?;
+    let matches = g.0.as_ref().is_some_and(|(q, _)| q.iter().any(|v| v.id == video_id));
+    if !matches {
+        return None;
+    }
+    cx.global_mut::<PendingQueue>().0.take()
+}
+
 pub fn player(cx: &App) -> Entity<Player> {
     cx.global::<PlayerHandle>().0.clone()
 }
 
 pub fn init(cx: &mut App) {
     let p = cx.new(Player::new);
+    cx.set_global(PlayerHandle(p.clone()));
+    cx.set_global(PlayerPool(vec![p.downgrade()]));
+    cx.set_global(PendingQueue::default());
+}
+
+/// At most this many players keep a libmpv engine (the one playing and four parked
+/// tabs; a parked one holds ~35-100 MB); the longest-parked ones beyond it are
+/// released and reload when shown again.
+const MAX_LIVE_ENGINES: usize = 5;
+
+/// Allocates a dedicated `Player` entity for a Watch page and registers it in the pool.
+pub fn new_player(cx: &mut App) -> Entity<Player> {
+    let p = cx.new(Player::new);
+    let pool = cx.default_global::<PlayerPool>();
+    pool.0.retain(|w| w.upgrade().is_some());
+    pool.0.push(p.downgrade());
+    p
+}
+
+/// Makes `p` the player that shortcuts, the mini player and PiP drive. The previous one is
+/// paused and parked with its engine, buffer and last frame intact, so showing it again is instant.
+pub fn set_active_player(p: Entity<Player>, cx: &mut App) {
+    let id = p.entity_id();
+    let pool = cx.default_global::<PlayerPool>();
+    pool.0.retain(|w| w.upgrade().is_some_and(|e| e.entity_id() != id));
+    pool.0.push(p.downgrade());
+    let old = player(cx);
+    if old.entity_id() == id {
+        return;
+    }
+    let (volume, muted) = {
+        let o = old.read(cx);
+        (o.volume, o.muted)
+    };
+    old.update(cx, |o, cx| o.park(cx));
+    p.update(cx, |n, _| n.sync_volume_mute(volume, muted));
     cx.set_global(PlayerHandle(p));
+    release_idle_engines(cx);
+    // deferred: this usually runs while the app view itself is being updated
+    cx.defer(crate::ui::app::rebind_player);
+}
+
+/// Releases the engines of the longest-parked players beyond [`MAX_LIVE_ENGINES`].
+pub fn release_idle_engines(cx: &mut App) {
+    let players: Vec<Entity<Player>> = cx.default_global::<PlayerPool>().0.iter().filter_map(|w| w.upgrade()).collect();
+    let active = player(cx).entity_id();
+    let live: Vec<bool> = players.iter().map(|p| p.read(cx).is_live_or_loading()).collect();
+    let active_idx = players.iter().position(|p| p.entity_id() == active);
+    for i in engines_to_release(&live, active_idx, MAX_LIVE_ENGINES) {
+        players[i].update(cx, |p, cx| p.shutdown(cx));
+    }
+}
+
+/// Indices (oldest first) of live engines to release so at most `max` stay live; never `active`.
+fn engines_to_release(live: &[bool], active: Option<usize>, max: usize) -> Vec<usize> {
+    let excess = live.iter().filter(|l| **l).count().saturating_sub(max);
+    live.iter()
+        .enumerate()
+        .filter(|&(i, l)| *l && Some(i) != active)
+        .map(|(i, _)| i)
+        .take(excess)
+        .collect()
+}
+
+/// Saves progress for every live video tab and tears down all libmpv engines off the UI thread.
+pub fn save_and_shutdown_all(cx: &mut App) {
+    let mut players: Vec<Entity<Player>> = cx
+        .try_global::<PlayerPool>()
+        .map(|pool| pool.0.iter().filter_map(|w| w.upgrade()).collect())
+        .unwrap_or_default();
+    let active = player(cx);
+    if !players.iter().any(|p| p.entity_id() == active.entity_id()) {
+        players.push(active);
+    }
+    for p in players {
+        p.update(cx, |p, cx| p.shutdown(cx));
+    }
+}
+
+/// Snapshot of a video tab's playback state (position, pause state, quality, audio
+/// track, speed, queue), used to rebuild a tab whose page or engine is gone.
+#[derive(Clone, Debug)]
+pub struct PlaybackSnapshot {
+    pub video: VideoItem,
+    pub time: f64,
+    pub duration: f64,
+    pub paused: bool,
+    pub quality: u32,
+    pub audio_track: Option<String>,
+    pub audio_only: bool,
+    pub speed: f64,
+    pub queue: Vec<VideoItem>,
+    pub queue_pos: Option<usize>,
+}
+
+/// Pre-warms libmpv on a background thread during startup so the UI thread never
+/// stalls when opening the app or clicking the first video.
+pub fn prewarm(cx: &mut App) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    let pl = player(cx);
+    if pl.read(cx).mpv.is_some() || STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let s = store::settings_snapshot();
+    let opts_owned = mpv_options(&s);
+    cx.spawn(async move |cx| {
+        let (tx, rx) = futures::channel::mpsc::unbounded::<MpvEvent>();
+        let res = blocking(move || {
+            let refs: Vec<(&str, &str)> = opts_owned.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+            Mpv::new(&refs, move |ev| {
+                let _ = tx.unbounded_send(ev);
+            })
+        })
+        .await;
+        if let Ok(m) = res {
+            let unused = pl.update(cx, |p, cx| {
+                if p.mpv.is_none() {
+                    p.attach_mpv(m, rx, cx);
+                    None
+                } else {
+                    Some(m)
+                }
+            });
+            // Never run Mpv::drop (thread joins + mpv_terminate_destroy) on the UI thread.
+            if let Some(extra) = unused {
+                crate::mem::drop_off_thread(extra);
+            }
+        }
+    })
+    .detach();
+}
+
+/// Demuxer limits (max bytes, back bytes, readahead secs): compact while parked in a background tab.
+/// 8 MiB behind the playhead is ~9 s of 1080p60; seeking further back refetches through the proxy.
+fn buffer_limits(background: bool) -> (&'static str, &'static str, &'static str) {
+    if background { ("12MiB", "4MiB", "8") } else { ("32MiB", "8MiB", "30") }
+}
+
+/// Hardware decoders in order (mpv tries the next one when a codec or GPU can't).
+/// Vulkan video (RADV) decodes without loading Mesa's VA-API driver and its LLVM, and
+/// copies frames back with less CPU than VA-API; CUDA is only probed last.
+const HWDEC: &str = "vulkan-copy,vaapi-copy,auto-copy";
+
+fn mpv_options(s: &store::Settings) -> Vec<(String, String)> {
+    mpv_options_for(s, false)
+}
+
+fn mpv_options_for(s: &store::Settings, background: bool) -> Vec<(String, String)> {
+    let vol = format!("{}", s.volume.round());
+    let ua = crate::api::http::BROWSER_UA;
+    let hw = if s.hwdec { HWDEC } else { "no" };
+    let (max_bytes, back_bytes, readahead) = buffer_limits(background);
+    let mut opts_owned: Vec<(String, String)> = [
+        ("vo", "libmpv"),
+        ("hwdec", hw),
+        ("keep-open", "yes"),
+        ("idle", "yes"),
+        ("ytdl", "no"),
+        ("terminal", "no"),
+        ("input-default-bindings", "no"),
+        ("input-vo-keyboard", "no"),
+        ("osc", "no"),
+        // mpv's built-in Lua scripts (stats, console, menus...) each run their own
+        // interpreter and thread in every player; the app draws its own UI
+        ("load-scripts", "no"),
+        ("load-stats-overlay", "no"),
+        ("load-console", "no"),
+        ("load-commands", "no"),
+        ("load-context-menu", "no"),
+        ("load-positioning", "no"),
+        ("load-select", "no"),
+        ("load-auto-profiles", "no"),
+        ("cache", "yes"),
+        ("cache-pause-initial", "no"),
+        ("cache-pause-wait", "0.5"),
+        ("demuxer-max-bytes", max_bytes),
+        ("demuxer-max-back-bytes", back_bytes),
+        ("demuxer-readahead-secs", readahead),
+        ("demuxer-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2"),
+        ("hls-bitrate", "max"),
+        ("network-timeout", "15"),
+        ("user-agent", ua),
+        ("volume", vol.as_str()),
+        ("volume-max", "150"),
+        ("hr-seek", "yes"),
+        ("force-seekable", "yes"),
+        ("audio-client-name", "Cachytube"),
+        ("sub-font-size", "42"),
+        ("sub-border-size", "2.5"),
+        ("sub-auto", "no"),
+        ("osd-level", "0"),
+        // software render path (frames are drawn at the video's size, so mostly a color
+        // conversion): libswscale's integer SIMD path takes about half the total CPU of
+        // zimg's multithreaded float pipeline here (2x 1080p60: 55% vs 110% of a core)
+        ("sws-allow-zimg", "no"),
+        ("sws-fast", "yes"),
+        ("sws-scaler", "fast-bilinear"),
+        ("video-sync", "audio"),
+        ("framedrop", "vo"),
+    ]
+    .into_iter()
+    .map(|(a, b)| (a.to_string(), b.to_string()))
+    .collect();
+    if background {
+        opts_owned.push(("pause".into(), "yes".into()));
+    }
+    if crate::store::mpv_http_proxy(&s.proxy) {
+        opts_owned.push(("http-proxy".into(), s.proxy.clone()));
+    }
+    if let Ok(f) = std::env::var("STREAMTUBE_MPV_LOG") {
+        opts_owned.push(("log-file".into(), f));
+    }
+    opts_owned
 }
 
 pub fn enqueue(v: VideoItem, cx: &mut App) {
@@ -123,9 +377,10 @@ impl Player {
             speed: s.default_speed,
             boost: None,
             eof: false,
+            seek_target: None,
             frame: None,
             old_frames: Vec::new(),
-            video_size: (16.0, 9.0),
+            video_size: (0.0, 0.0),
             segments: Vec::new(),
             skipped: HashSet::new(),
             sb_prompt: None,
@@ -148,6 +403,9 @@ impl Player {
             last_activity: std::time::Instant::now(),
             audio_track: None,
             show_stats: false,
+            history_recorded: false,
+            background_mode: false,
+            resume_on_activate: false,
         }
         .with_cx(cx)
     }
@@ -156,100 +414,147 @@ impl Player {
         self
     }
 
-    fn ensure_mpv(&mut self, cx: &mut Context<Self>) -> Option<Arc<Mpv>> {
-        if let Some(m) = &self.mpv {
-            return Some(m.clone());
-        }
-        let s = store::settings_snapshot();
-        let (tx, rx) = futures::channel::mpsc::unbounded::<MpvEvent>();
-        let vol = format!("{}", s.volume.round());
-        let ua = crate::api::http::BROWSER_UA;
-        let hw = if s.hwdec { "auto-copy" } else { "no" };
-        let opts: Vec<(&str, &str)> = vec![
-            ("vo", "libmpv"),
-            ("hwdec", hw),
-            ("keep-open", "yes"),
-            ("idle", "yes"),
-            ("ytdl", "no"),
-            ("terminal", "no"),
-            ("input-default-bindings", "no"),
-            ("input-vo-keyboard", "no"),
-            ("osc", "no"),
-            ("cache", "yes"),
-            ("demuxer-max-bytes", "96MiB"),
-            ("demuxer-max-back-bytes", "24MiB"),
-            ("demuxer-readahead-secs", "40"),
-            ("network-timeout", "20"),
-            ("user-agent", ua),
-            ("volume", &vol),
-            ("volume-max", "150"),
-            ("hr-seek", "yes"),
-            ("force-seekable", "yes"),
-            ("audio-client-name", "Stream Tube"),
-            ("sub-font-size", "42"),
-            ("sub-border-size", "2.5"),
-            ("sub-auto", "no"),
-            ("osd-level", "0"),
-            // software render path: convert colors only, never scale on the CPU
-            ("zimg-fast", "yes"),
-            ("zimg-scaler", "bilinear"),
-            ("zimg-dither", "no"),
-            ("zimg-threads", "auto"),
-            ("sws-scaler", "fast-bilinear"),
-            ("video-sync", "audio"),
-            ("framedrop", "vo"),
-        ];
-        let opts: Vec<(&str, &str)> = opts.into_iter().collect();
-        let proxy = s.proxy.clone();
-        let mut opts_owned: Vec<(String, String)> = opts.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
-        // normal videos reach mpv through the app's local stream proxy, which already
-        // uses the user's proxy; mpv itself only fetches live streams directly, and can
-        // only use HTTP proxies (127.0.0.1 is excluded through no_proxy, see main)
-        if crate::store::mpv_http_proxy(&proxy) {
-            opts_owned.push(("http-proxy".into(), proxy));
-        }
-        if let Ok(f) = std::env::var("STREAMTUBE_MPV_LOG") {
-            opts_owned.push(("log-file".into(), f));
-        }
-        let refs: Vec<(&str, &str)> = opts_owned.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
-        match Mpv::new(&refs, move |ev| {
-            let _ = tx.unbounded_send(ev);
-        }) {
-            Ok(m) => {
-                self.mpv = Some(m.clone());
-                cx.spawn(async move |this, cx| {
-                    use futures::StreamExt;
-                    let mut rx = rx;
-                    while let Some(ev) = rx.next().await {
-                        // coalesce queued events
-                        let mut batch = vec![ev];
-                        while let Ok(e) = rx.try_recv() {
-                            batch.push(e);
+    fn attach_mpv(
+        &mut self,
+        m: Arc<Mpv>,
+        rx: futures::channel::mpsc::UnboundedReceiver<MpvEvent>,
+        cx: &mut Context<Self>,
+    ) {
+        self.mpv = Some(m);
+        cx.spawn(async move |this, cx| {
+            use futures::StreamExt;
+            let mut rx = rx;
+            while let Some(ev) = rx.next().await {
+                // coalesce queued events
+                let mut batch = vec![ev];
+                while let Ok(e) = rx.try_recv() {
+                    batch.push(e);
+                }
+                let ok = this
+                    .update(cx, |p, cx| {
+                        for e in batch {
+                            p.handle_event(e, cx);
                         }
-                        let ok = this
-                            .update(cx, |p, cx| {
-                                for e in batch {
-                                    p.handle_event(e, cx);
-                                }
-                            })
-                            .is_ok();
-                        if !ok {
-                            break;
-                        }
-                    }
-                })
-                .detach();
-                Some(m)
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
             }
-            Err(e) => {
-                self.init_error = Some(format!("Could not start the video engine (libmpv): {e}"));
-                None
-            }
-        }
+        })
+        .detach();
     }
 
     pub fn mpv(&self) -> Option<Arc<Mpv>> {
         self.mpv.clone()
+    }
+
+    pub fn is_live_or_loading(&self) -> bool {
+        self.mpv.is_some() || self.loading
+    }
+
+    pub fn history_recorded(&self) -> bool {
+        self.history_recorded
+    }
+
+    fn apply_buffer_mode(&self) {
+        let Some(m) = &self.mpv else { return };
+        let (max_bytes, back_bytes, readahead) = buffer_limits(self.background_mode);
+        m.set("demuxer-max-bytes", max_bytes);
+        m.set("demuxer-max-back-bytes", back_bytes);
+        m.set("demuxer-readahead-secs", readahead);
+    }
+
+    fn record_history_if_needed(&mut self) {
+        if self.history_recorded {
+            return;
+        }
+        if let Some(v) = &self.video {
+            self.history_recorded = true;
+            store::history_add(v);
+            crate::api::web::report_start(&v.id, self.duration);
+        }
+    }
+
+    /// Toggles compact memory mode when parking/unparking a tab's live mpv instance.
+    /// Keeps the latest decoded `frame` so switching back to the tab draws immediately.
+    fn set_background_mode(&mut self, bg: bool, cx: &mut Context<Self>) {
+        if self.background_mode == bg {
+            return;
+        }
+        self.background_mode = bg;
+        self.apply_buffer_mode();
+        if bg {
+            for old in self.old_frames.drain(..) {
+                cx.drop_image(old, None);
+            }
+        }
+    }
+
+    /// Pauses this player while its tab is hidden, remembering whether to resume.
+    fn park(&mut self, cx: &mut Context<Self>) {
+        self.end_boost();
+        if !self.paused && self.video.is_some() {
+            self.resume_on_activate = true;
+            self.set_paused(true);
+        }
+        self.set_background_mode(true, cx);
+        if let Some(m) = &self.mpv {
+            m.release_render_buffer();
+        }
+        cx.notify();
+    }
+
+    /// Shows a parked player again: resumes where it was, reloading only if its engine was released.
+    pub fn unpark(&mut self, cx: &mut Context<Self>) {
+        let resume = std::mem::take(&mut self.resume_on_activate);
+        if self.mpv.is_none() && !self.loading
+            && let Some(mut snap) = self.snapshot()
+        {
+            snap.paused = !resume;
+            self.restore_snapshot(snap, cx);
+            return;
+        }
+        self.set_background_mode(false, cx);
+        if resume {
+            self.set_paused(false);
+        }
+        cx.notify();
+    }
+
+    /// Keeps shared volume & mute in sync across video tabs on switch.
+    pub fn sync_volume_mute(&mut self, volume: f64, muted: bool) {
+        let volume = volume.clamp(0.0, 150.0);
+        self.volume = volume;
+        self.muted = muted;
+        if let Some(m) = &self.mpv {
+            m.set_f64("volume", volume);
+            m.set_flag("mute", muted || self.muted_by_sb);
+        }
+    }
+
+    /// Releases this player's libmpv engine off the UI thread (used on tab close or LRU eviction).
+    pub fn shutdown(&mut self, cx: &mut Context<Self>) {
+        self.save_progress(true);
+        if self.history_recorded {
+            if let Some(v) = &self.video {
+                crate::api::web::report_stop(&v.id, self.time);
+            }
+        }
+        self.load_serial += 1;
+        if let Some(m) = self.mpv.take() {
+            crate::mem::drop_off_thread(m);
+        }
+        self.loading = false;
+        self.paused = true;
+        self.buffering = false;
+        self.seeking = false;
+        if let Some(old) = self.frame.take() {
+            cx.drop_image(old, None);
+        }
+        for old in self.old_frames.drain(..) {
+            cx.drop_image(old, None);
+        }
     }
 
     fn handle_event(&mut self, ev: MpvEvent, cx: &mut Context<Self>) {
@@ -275,17 +580,19 @@ impl Player {
                             if let Some(old) = self.frame.replace(img) {
                                 self.old_frames.push(old);
                             }
-                            // drop textures of frames that are no longer displayed
-                            while self.old_frames.len() > 1 {
+                            // keep 2 previous frames alive so an in-flight GPU swapchain reconfigure
+                            // (e.g. fullscreen transition) never references a dropped atlas texture
+                            while self.old_frames.len() > 2 {
                                 let o = self.old_frames.remove(0);
                                 cx.drop_image(o, None);
                             }
-                            cx.notify();
+                            cx.emit(PlayerEvent::Frame);
                         }
                     }
                 }
             }
             MpvEvent::FileLoaded => {
+                self.seek_target = None;
                 self.loading = false;
                 self.eof = false;
                 self.apply_caption();
@@ -294,6 +601,7 @@ impl Player {
             }
             MpvEvent::PlaybackRestart => {
                 self.seeking = false;
+                self.seek_target = None;
                 cx.notify();
             }
             MpvEvent::EndFile { eof, error } => {
@@ -322,8 +630,12 @@ impl Player {
                     && self.last_prop_notify.elapsed() < std::time::Duration::from_millis(500);
                 match (name, val) {
                     ("time-pos", PropValue::Double(t)) => {
-                        self.time = t;
-                        self.on_time(cx);
+                        // positions from before an unfinished seek would pull the bar back
+                        if seek_settled(self.seek_target, t) {
+                            self.seek_target = None;
+                            self.time = t;
+                            self.on_time(cx);
+                        }
                     }
                     ("duration", PropValue::Double(d)) => self.duration = d,
                     ("pause", PropValue::Flag(b)) => self.paused = b,
@@ -354,17 +666,24 @@ impl Player {
     }
 
     fn on_ended(&mut self, cx: &mut Context<Self>) {
-        self.save_progress(true);
+        if let Some(v) = &self.video {
+            let dur = if self.duration > 0.0 { self.duration } else { self.time.max(1.0) };
+            if self.duration > 0.0 {
+                self.time = dur;
+            }
+            if self.history_recorded {
+                // through the queue, after any periodic save still waiting in it
+                store::history_progress_queued(&v.id, dur, dur, true);
+                self.last_progress_save = dur;
+                crate::api::web::report_progress(&v.id, dur, false);
+            }
+            cx.default_global::<crate::ui::cards::Watched>().0.insert(v.id.clone(), (dur, dur));
+            crate::ui::app::refresh_all_pages(cx);
+        }
         if self.loop_video {
             self.seek_to(0.0);
             self.set_paused(false);
             return;
-        }
-        if let Some(pos) = self.queue_pos {
-            if pos + 1 < self.queue.len() {
-                self.play_queue_index(pos + 1, cx);
-                return;
-            }
         }
         cx.emit(PlayerEvent::Ended);
     }
@@ -380,12 +699,17 @@ impl Player {
 
     fn on_time(&mut self, cx: &mut Context<Self>) {
         let t = self.time;
-        // progress save
-        if (t - self.last_progress_save).abs() >= 5.0 {
-            self.save_progress(false);
+        let just_completed = store::is_fully_watched_progress(t, self.duration)
+            && !store::is_fully_watched_progress(self.last_progress_save, self.duration);
+        // progress save (also fires immediately upon crossing the completed threshold)
+        if just_completed || (t - self.last_progress_save).abs() >= 5.0 {
+            self.save_progress(just_completed);
             let id = self.video.as_ref().map(|v| v.id.clone());
             if let Some(id) = id {
                 cx.default_global::<crate::ui::cards::Watched>().0.insert(id, (t, self.duration));
+            }
+            if just_completed {
+                crate::ui::app::refresh_all_pages(cx);
             }
         }
         // SponsorBlock
@@ -465,33 +789,107 @@ impl Player {
     }
 
     pub fn save_progress(&mut self, force: bool) {
+        if !self.history_recorded {
+            return;
+        }
         if let Some(v) = &self.video {
             if force || self.time > 0.0 {
-                store::history_progress(&v.id, self.time, self.duration);
+                // the periodic save goes to a background thread; a forced one (switching
+                // videos, pausing, the end, quitting) is written before going on
+                store::history_progress_queued(&v.id, self.time, self.duration, force);
                 self.last_progress_save = self.time;
                 crate::api::web::report_progress(&v.id, self.time, !self.paused);
             }
         }
     }
 
-    /// Starts playing a video. Fetches streams, SponsorBlock segments and resumes progress.
-    pub fn play(&mut self, video: VideoItem, start: Option<f64>, cx: &mut Context<Self>) {
-        self.save_progress(true);
-        if let Some(prev) = &self.video {
-            crate::api::web::report_stop(&prev.id, self.time);
+    /// Captures the current playback state for a Watch tab before switching away.
+    pub fn snapshot(&self) -> Option<PlaybackSnapshot> {
+        let video = self.video.clone()?;
+        Some(PlaybackSnapshot {
+            video,
+            time: self.time,
+            duration: self.duration,
+            paused: self.paused,
+            quality: self.quality,
+            audio_track: self.audio_track.clone(),
+            audio_only: self.audio_only,
+            speed: self.speed,
+            queue: self.queue.clone(),
+            queue_pos: self.queue_pos,
+        })
+    }
+
+    /// Restores a previously parked Watch tab's playback state (position, pause, quality, speed, queue).
+    pub fn restore_snapshot(&mut self, snap: PlaybackSnapshot, cx: &mut Context<Self>) {
+        self.background_mode = false;
+        self.resume_on_activate = false;
+        self.quality = snap.quality;
+        self.audio_only = snap.audio_only;
+        self.queue = snap.queue;
+        self.queue_pos = snap.queue_pos;
+        // Pass explicit time unconditionally (even 0.0) so a tab rewound to 0:00 never jumps to old history.
+        let resume = Some(snap.time.max(0.0));
+        let dur = snap.duration;
+        self.play_inner(
+            snap.video,
+            resume,
+            snap.paused,
+            snap.audio_track,
+            Some(snap.speed),
+            cx,
+        );
+        if self.duration <= 0.0 && dur > 0.0 {
+            self.duration = dur;
         }
-        let Some(mpv) = self.ensure_mpv(cx) else {
-            self.video = Some(video);
-            cx.notify();
-            return;
-        };
+    }
+
+    /// Starts playing a video. Fetches streams immediately (without blocking on SponsorBlock)
+    /// and resumes progress from the indexed history lookup.
+    pub fn play(&mut self, video: VideoItem, start: Option<f64>, cx: &mut Context<Self>) {
+        self.background_mode = false;
+        self.resume_on_activate = false;
+        self.play_inner(video, start, false, None, None, cx);
+    }
+
+    /// Preloads a video in a background tab (paused, compact buffer, first frame ready)
+    /// without polluting watch history until the user actually switches to and plays it.
+    pub fn play_background(&mut self, video: VideoItem, start: Option<f64>, cx: &mut Context<Self>) {
+        self.background_mode = true;
+        self.resume_on_activate = true;
+        self.play_inner(video, start, true, None, None, cx);
+    }
+
+    fn play_inner(
+        &mut self,
+        mut video: VideoItem,
+        start: Option<f64>,
+        start_paused: bool,
+        audio_track: Option<String>,
+        explicit_speed: Option<f64>,
+        cx: &mut Context<Self>,
+    ) {
+        self.save_progress(true);
+        if self.history_recorded {
+            if let Some(prev) = &self.video {
+                crate::api::web::report_stop(&prev.id, self.time);
+            }
+        }
+        // Prefer cached original untranslated title immediately.
+        if let Some(Some(orig)) = services::original_title_cached(&video.id) {
+            video.title = orig;
+        }
         self.load_serial += 1;
         self.fallback_tried = false;
         let serial = self.load_serial;
         self.video = Some(video.clone());
         self.loading = true;
         self.error = None;
-        self.time = 0.0;
+        self.init_error = None;
+        self.time = start.unwrap_or(0.0);
+        self.last_progress_save = self.time;
+        self.paused = start_paused;
+        self.history_recorded = false;
         self.duration = video.duration_secs.unwrap_or(0) as f64;
         self.eof = false;
         self.segments.clear();
@@ -504,22 +902,28 @@ impl Player {
         self.annotations = Arc::new(Vec::new());
         self.ambient = None;
         self.channel_id = video.channel_id.clone();
-        self.audio_track = None;
+        self.audio_track = audio_track;
+        self.video_size = (0.0, 0.0);
         if let Some(old) = self.frame.take() {
             cx.drop_image(old, None);
         }
-        let _ = mpv.command(&["stop"]);
-        store::history_add(&video);
-        // with the browser sign-in, the video goes into the account's YouTube history
-        // and the position reported as it plays is where other devices resume
-        crate::api::web::report_start(&video.id, self.duration);
+        if let Some(mpv) = &self.mpv {
+            let _ = mpv.command(&["stop"]);
+            mpv.set_flag("pause", start_paused);
+            self.apply_buffer_mode();
+        }
+        if !start_paused {
+            // with the browser sign-in, the video goes into the account's YouTube history
+            // and the position reported as it plays is where other devices resume
+            self.record_history_if_needed();
+        }
         let s = store::settings_snapshot();
         let id = video.id.clone();
         let resume = if start.is_some() {
             start
         } else if s.resume_playback {
-            store::progress_map().get(&id).and_then(|(p, d)| {
-                (*p > 10.0 && (*d <= 0.0 || *p < d - 15.0)).then_some(*p)
+            store::history_progress_for(&id).and_then(|(p, d)| {
+                (p > 10.0 && (d <= 0.0 || p < d - 15.0)).then_some(p)
             })
         } else {
             None
@@ -528,32 +932,89 @@ impl Player {
         if s.annotations {
             self.load_annotations(cx);
         }
+        // Fetch SponsorBlock independently so playback NEVER waits on sponsor.ajay.app!
+        if s.sponsorblock {
+            let id_sb = id.clone();
+            let sb = s.clone();
+            cx.spawn(async move |this, cx| {
+                let segs = blocking(move || {
+                    let cats: Vec<String> = sb
+                        .sb_actions
+                        .iter()
+                        .filter(|(_, a)| a.as_str() != "off")
+                        .map(|(c, _)| c.clone())
+                        .collect();
+                    services::sponsor_segments(&id_sb, &sb.sponsorblock_server, &cats).unwrap_or_default()
+                })
+                .await;
+                let _ = this.update(cx, |p, cx| {
+                    if p.load_serial == serial && !segs.is_empty() {
+                        p.segments = segs;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        // Resolve streams (and initialize libmpv off-thread in parallel when needed)
+        // so the UI thread never stalls and background tabs pre-buffer seamlessly.
+        let need_mpv = self.mpv.is_none();
+        let bg_init = self.background_mode || start_paused;
+        let opts_owned = need_mpv.then(|| mpv_options_for(&s, bg_init));
         cx.spawn(async move |this, cx| {
             let id2 = id.clone();
-            let streams_fut = blocking(move || streams::get_streams(&id2));
             let id3 = id.clone();
-            let sb = s.clone();
-            let seg_fut = blocking(move || {
-                if !sb.sponsorblock {
-                    return Vec::new();
-                }
-                let cats: Vec<String> = sb
-                    .sb_actions
-                    .iter()
-                    .filter(|(_, a)| a.as_str() != "off")
-                    .map(|(c, _)| c.clone())
-                    .collect();
-                services::sponsor_segments(&id3, &sb.sponsorblock_server, &cats).unwrap_or_default()
-            });
-            let (res, segs) = futures::join!(streams_fut, seg_fut);
-            let _ = this.update(cx, |p, cx| {
+            let streams_fut = blocking(move || streams::get_streams(&id2));
+            let music_fut = blocking(move || crate::api::innertube::is_music(&id3).ok());
+            let mpv_fut = async move {
+                let Some(opts_owned) = opts_owned else { return None };
+                let (tx, rx) = futures::channel::mpsc::unbounded::<MpvEvent>();
+                let res = blocking(move || {
+                    let refs: Vec<(&str, &str)> = opts_owned.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+                    Mpv::new(&refs, move |ev| {
+                        let _ = tx.unbounded_send(ev);
+                    })
+                })
+                .await;
+                Some((res, rx))
+            };
+            let (res, mpv_res, music) = futures::join!(streams_fut, mpv_fut, music_fut);
+            let mut drop_mpv: Option<Arc<Mpv>> = None;
+            let updated = this.update(cx, |p, cx| {
                 if p.load_serial != serial {
+                    if let Some((Ok(m), _)) = mpv_res {
+                        drop_mpv = Some(m);
+                    }
                     return;
                 }
-                p.segments = segs;
+                if let Some((mres, rx)) = mpv_res {
+                    match mres {
+                        Ok(m) => {
+                            if p.mpv.is_none() {
+                                p.attach_mpv(m, rx, cx);
+                            } else {
+                                drop_mpv = Some(m);
+                            }
+                        }
+                        Err(e) => {
+                            if p.mpv.is_none() {
+                                p.loading = false;
+                                p.init_error = Some(format!("Could not start the video engine (libmpv): {e}"));
+                                cx.notify();
+                                return;
+                            }
+                        }
+                    }
+                }
+                if let Some(m) = &p.mpv {
+                    m.set_f64("volume", p.volume);
+                    m.set_flag("mute", p.muted || p.muted_by_sb);
+                    p.apply_buffer_mode();
+                }
                 match res {
                     Ok(info) => {
                         let info = Arc::new(info);
+                        let music = music.unwrap_or_else(|| crate::api::innertube::looks_like_music(&info.title, &info.author));
                         if p.duration <= 0.0 {
                             p.duration = info.length_secs as f64;
                         }
@@ -562,7 +1023,9 @@ impl Player {
                                 v.channel_id = Some(info.channel_id.clone());
                             }
                             if v.title.is_empty() {
-                                v.title = info.title.clone();
+                                v.title = services::original_title_cached(&v.id)
+                                    .flatten()
+                                    .unwrap_or_else(|| info.title.clone());
                             }
                             if v.channel_name.is_empty() {
                                 v.channel_name = info.author.clone();
@@ -579,21 +1042,26 @@ impl Player {
                             p.streams.as_ref().and_then(|i| {
                                 i.captions
                                     .iter()
-                                    .position(|c| c.lang.starts_with(&s.captions_lang) && !c.auto)
-                                    .or_else(|| i.captions.iter().position(|c| c.lang.starts_with(&s.captions_lang)))
+                                    .position(|c| c.lang.starts_with(&s.captions_lang))
                             })
                         } else {
                             None
                         };
-                        // speed per channel
-                        let speed = p
-                            .channel_id
-                            .as_deref()
-                            .filter(|_| s.remember_speed_per_channel)
-                            .and_then(store::channel_speed)
-                            .unwrap_or(s.default_speed);
+                        // music always starts at 1x; otherwise the channel's or the default speed
+                        // (a restored tab keeps the speed it had)
+                        let speed = explicit_speed.unwrap_or_else(|| {
+                            if music {
+                                return 1.0;
+                            }
+                            p.channel_id
+                                .as_deref()
+                                .filter(|_| s.remember_speed_per_channel)
+                                .and_then(store::channel_speed)
+                                .unwrap_or(s.default_speed)
+                        });
                         p.speed = speed;
-                        p.load_current(resume, false, cx);
+                        let keep_pause = p.paused;
+                        p.load_current(resume, keep_pause, cx);
                     }
                     Err(e) => {
                         p.loading = false;
@@ -602,6 +1070,12 @@ impl Player {
                 }
                 cx.notify();
             });
+            if updated.is_err() {
+                // Entity was dropped while loading; tear down any newly created mpv off-thread.
+            }
+            if let Some(extra) = drop_mpv {
+                crate::mem::drop_off_thread(extra);
+            }
         })
         .detach();
     }
@@ -679,6 +1153,11 @@ impl Player {
         };
         let was_paused = self.paused;
         let mut opts = vec![format!("speed={}", self.speed)];
+        if info.hls_only && !info.is_live {
+            // the proxy already picked one rendition: limit how much of its opening
+            // segments libavformat reads before playback can start or resume
+            opts.push("demuxer-lavf-analyzeduration=0.8".into());
+        }
         if let Some(t) = start.filter(|t| *t > 0.0) {
             opts.push(format!("start={t}"));
         }
@@ -697,6 +1176,10 @@ impl Player {
         let res = mpv.command(&["loadfile", &src, "replace", "-1", &joined]).or_else(|_| mpv.command(&["loadfile", &src, "replace", &joined]));
         if let Err(e) = res {
             self.error = Some(e.to_string());
+        }
+        // Pre-warm the next video in the active playlist/queue so advancing is instant.
+        if let Some(next) = self.queue_pos.and_then(|i| self.queue.get(i + 1)) {
+            streams::prefetch(&next.id);
         }
         cx.notify();
     }
@@ -735,7 +1218,7 @@ impl Player {
         let s = store::settings_snapshot();
         self.loop_video = s.loop_video;
         if let Some(m) = &self.mpv {
-            m.set("hwdec", if s.hwdec { "auto-copy" } else { "no" });
+            m.set("hwdec", if s.hwdec { HWDEC } else { "no" });
         }
         self.apply_caption_style();
         if self.video.is_some() {
@@ -747,8 +1230,7 @@ impl Player {
                 if let Some(i) = self.streams.as_ref().and_then(|i| {
                     i.captions
                         .iter()
-                        .position(|c| c.lang.starts_with(&s.captions_lang) && !c.auto)
-                        .or_else(|| i.captions.iter().position(|c| c.lang.starts_with(&s.captions_lang)))
+                        .position(|c| c.lang.starts_with(&s.captions_lang))
                 }) {
                     self.caption = Some(i);
                     self.apply_caption();
@@ -933,6 +1415,9 @@ impl Player {
 
     pub fn set_paused(&mut self, p: bool) {
         self.paused = p;
+        if !p {
+            self.record_history_if_needed();
+        }
         if let Some(m) = &self.mpv {
             m.set_flag("pause", p);
         }
@@ -944,6 +1429,7 @@ impl Player {
     pub fn seek_to(&mut self, t: f64) {
         let t = if self.duration > 0.0 { t.clamp(0.0, self.duration - 0.1) } else { t.max(0.0) };
         self.time = t;
+        self.seek_target = Some((t, std::time::Instant::now()));
         if let Some(m) = &self.mpv {
             let _ = m.command(&["seek", &format!("{t}"), "absolute+exact"]);
         }
@@ -1021,7 +1507,7 @@ impl Player {
 
     pub fn screenshot(&mut self, cx: &mut Context<Self>) {
         if let Some(m) = &self.mpv {
-            let dir = dirs::picture_dir().unwrap_or_else(std::env::temp_dir).join("Stream Tube");
+            let dir = dirs::picture_dir().unwrap_or_else(std::env::temp_dir).join("Cachytube");
             let _ = std::fs::create_dir_all(&dir);
             let name = format!(
                 "{}-{}.png",
@@ -1038,6 +1524,7 @@ impl Player {
         self.save_progress(true);
         if let Some(v) = &self.video {
             crate::api::web::report_stop(&v.id, self.time);
+            crate::ui::app::sync_tab_playback_paused(&v.id, self.time, cx);
         }
         self.load_serial += 1;
         if let Some(m) = &self.mpv {
@@ -1046,9 +1533,19 @@ impl Player {
         self.video = None;
         self.streams = None;
         self.loading = false;
+        self.paused = true;
         self.queue.clear();
         self.queue_pos = None;
+        self.chapters.clear();
+        self.heatmap.clear();
+        self.storyboard = None;
+        self.segments.clear();
+        self.annotations = Arc::new(Vec::new());
+        self.ambient = None;
         if let Some(old) = self.frame.take() {
+            cx.drop_image(old, None);
+        }
+        for old in self.old_frames.drain(..) {
             cx.drop_image(old, None);
         }
         cx.notify();
@@ -1076,9 +1573,19 @@ impl Player {
     }
 }
 
-/// Applies changed settings to the running player.
+/// Applies changed settings to every live player across open tabs.
 pub fn apply_settings(cx: &mut App) {
-    player(cx).update(cx, |p, cx| p.apply_settings(cx));
+    let mut players: Vec<Entity<Player>> = cx
+        .try_global::<PlayerPool>()
+        .map(|pool| pool.0.iter().filter_map(|w| w.upgrade()).collect())
+        .unwrap_or_default();
+    let active = player(cx);
+    if !players.iter().any(|p| p.entity_id() == active.entity_id()) {
+        players.push(active);
+    }
+    for p in players {
+        p.update(cx, |p, cx| p.apply_settings(cx));
+    }
 }
 
 struct Guard<F: FnMut()>(F);
@@ -1174,5 +1681,90 @@ mod chapter_tests {
         assert_eq!(chapter_target(&c, 60.0, -1), Some(0.0));
         assert_eq!(chapter_target(&c, 10.0, -1), Some(0.0));
         assert_eq!(chapter_target(&[], 10.0, 1), None);
+    }
+}
+
+/// Whether a reported position ends the wait for a seek: it is near the target,
+/// or mpv took over 4 s (a seek it dropped must not freeze the clock).
+fn seek_settled(target: Option<(f64, std::time::Instant)>, reported: f64) -> bool {
+    match target {
+        None => true,
+        Some((t, at)) => (reported - t).abs() < 1.0 || at.elapsed() > std::time::Duration::from_secs(4),
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::engines_to_release;
+
+    #[test]
+    fn releases_the_longest_parked_engines_first() {
+        let live = [true, false, true, true, true, true];
+        assert_eq!(engines_to_release(&live, Some(5), 4), vec![0]);
+        assert_eq!(engines_to_release(&live, Some(5), 2), vec![0, 2, 3]);
+    }
+
+    #[test]
+    fn never_releases_the_active_engine() {
+        let live = [true, true, true];
+        assert_eq!(engines_to_release(&live, Some(0), 1), vec![1, 2]);
+        assert_eq!(engines_to_release(&live, Some(0), 0), vec![1, 2]);
+    }
+
+    #[test]
+    fn nothing_to_release_within_the_limit() {
+        assert!(engines_to_release(&[true, true, false], None, 4).is_empty());
+        assert!(engines_to_release(&[], None, 0).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod seek_tests {
+    use super::seek_settled;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn stale_positions_wait_for_the_seek() {
+        let now = Instant::now();
+        assert!(seek_settled(None, 12.0));
+        assert!(!seek_settled(Some((300.0, now)), 12.0), "old position while seeking forward");
+        assert!(!seek_settled(Some((5.0, now)), 300.0), "old position while seeking back");
+        assert!(seek_settled(Some((300.0, now)), 300.4), "landed");
+        assert!(seek_settled(Some((300.0, now)), 299.2), "landed a frame early");
+    }
+
+    #[test]
+    fn a_lost_seek_releases_the_clock() {
+        let old = Instant::now() - Duration::from_secs(5);
+        assert!(seek_settled(Some((300.0, old)), 12.0));
+    }
+
+    #[test]
+    fn mpv_options_optimize_startup_and_memory() {
+        let s = crate::store::Settings::default();
+        let opts = super::mpv_options(&s);
+        fn get<'a>(o: &'a [(String, String)], k: &str) -> Option<&'a str> {
+            o.iter().find(|(a, _)| a == k).map(|(_, b)| b.as_str())
+        }
+        assert_eq!(get(&opts, "cache-pause-initial"), Some("no"));
+        assert_eq!(get(&opts, "demuxer-max-bytes"), Some("32MiB"));
+        assert_eq!(get(&opts, "demuxer-max-back-bytes"), Some("8MiB"));
+        assert_eq!(get(&opts, "demuxer-readahead-secs"), Some("30"));
+        assert_eq!(get(&opts, "hls-bitrate"), Some("max"));
+        assert_eq!(get(&opts, "hwdec"), Some(super::HWDEC), "Vulkan video first, then VA-API");
+        assert!(super::HWDEC.starts_with("vulkan-copy,vaapi-copy"));
+        assert_eq!(get(&opts, "sws-allow-zimg"), Some("no"));
+        let off = super::mpv_options(&crate::store::Settings { hwdec: false, ..Default::default() });
+        assert_eq!(get(&off, "hwdec"), Some("no"));
+        assert!(get(&opts, "demuxer-lavf-o").unwrap_or("").contains("reconnect=1"));
+
+        let bg = super::mpv_options_for(&s, true);
+        assert_eq!(get(&bg, "demuxer-max-bytes"), Some("12MiB"));
+        assert_eq!(get(&bg, "demuxer-max-back-bytes"), Some("4MiB"));
+        assert_eq!(get(&bg, "demuxer-readahead-secs"), Some("8"));
+        assert_eq!(get(&bg, "pause"), Some("yes"));
+        for script in ["load-scripts", "load-stats-overlay", "load-console", "load-select", "load-auto-profiles"] {
+            assert_eq!(get(&opts, script), Some("no"), "{script}: no Lua scripts per player");
+        }
     }
 }

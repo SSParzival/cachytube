@@ -719,6 +719,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
+name = "cachytube"
+version = "0.8.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "chrono",
+ "dirs 6.0.0",
+ "futures",
+ "gpui-kit",
+ "image",
+ "libloading 0.9.1",
+ "open",
+ "parking_lot",
+ "rand 0.9.5",
+ "raw-window-handle",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.11.1",
+ "smallvec",
+ "tungstenite",
+ "ureq",
+ "zbus 5.19.0",
+]
+
+[[package]]
 name = "calloop"
 version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -932,9 +959,9 @@ dependencies = [
 
 [[package]]
 name = "cookie"
-version = "0.18.2"
+version = "0.18.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a373e3602691c3cdea496d2f0ee5935151e6168fe87739483c463db1b2f2f87"
+checksum = "d55f2d6c30eeec7d5c6f98bd4395d4abb1895629eab97ee6522d340623615f8a"
 dependencies = [
  "percent-encoding",
  "time",
@@ -2586,8 +2613,6 @@ dependencies = [
 [[package]]
 name = "gpui-pre-wgpu"
 version = "0.3.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc76608d385f6d0dcbad44504b1bf669dac3b7d7ffa2885acdb7c1c358caf852"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -2613,6 +2638,8 @@ dependencies = [
 [[package]]
 name = "gpui-pre-windows"
 version = "0.3.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7201762420222d5b5ce5bdf0056996199212a3349bfb2457a3a0238c688681f3"
 dependencies = [
  "accesskit",
  "accesskit_windows",
@@ -6081,33 +6108,6 @@ name = "str_indices"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d08889ec5408683408db66ad89e0e1f93dff55c73a4ccc71c427d5b277ee47e6"
-
-[[package]]
-name = "streamtube"
-version = "0.7.1-alpha"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "chrono",
- "dirs 6.0.0",
- "embed-resource",
- "futures",
- "gpui-kit",
- "image",
- "libloading 0.9.1",
- "open",
- "parking_lot",
- "rand 0.9.5",
- "raw-window-handle",
- "rusqlite",
- "serde",
- "serde_json",
- "sha1",
- "sha2 0.11.1",
- "smallvec",
- "tungstenite",
- "ureq",
-]
 
 [[package]]
 name = "strict-num"

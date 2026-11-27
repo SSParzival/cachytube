@@ -5,12 +5,12 @@ use crate::ui::widgets::*;
 use crate::ui::*;
 
 pub struct DownloadsPage {
-    scroll: ScrollHandle,
+    scroll: PageScrollHandle,
 }
 
 impl DownloadsPage {
     pub fn new(_window: &mut Window, _cx: &mut Context<Self>) -> Self {
-        Self { scroll: ScrollHandle::new() }
+        Self { scroll: PageScrollHandle::default() }
     }
 }
 
@@ -39,14 +39,14 @@ impl Render for DownloadsPage {
                     .items_center()
                     .gap_4()
                     .p_3()
-                    .rounded_xl()
+                    .rounded_sm()
                     .bg(p.surface)
                     .child(
                         div()
                             .id(SharedString::from(format!("dlt-{id}")))
                             .cursor_pointer()
                             .on_click(move |_, window, cx| navigate(Route::Watch { id: vid.clone(), playlist: None, start: None }, window, cx))
-                            .child(img(SharedString::from(j.video.thumbnail.clone())).w(px(160.)).h(px(90.)).rounded_lg().object_fit(ObjectFit::Cover)),
+                            .child(img(SharedString::from(j.video.thumbnail.clone())).w(px(160.)).h(px(90.)).rounded_sm().object_fit(ObjectFit::Cover)),
                     )
                     .child(
                         div()
@@ -55,7 +55,11 @@ impl Render for DownloadsPage {
                             .flex_1()
                             .min_w_0()
                             .gap_2()
-                            .child(div().text_base().font_weight(FontWeight::SEMIBOLD).text_color(p.text).truncate().child(j.video.title.clone()))
+                            .child(div().text_base().font_weight(FontWeight::SEMIBOLD).text_color(p.text).truncate().child(
+                                crate::api::services::original_title_cached(&j.video.id)
+                                    .flatten()
+                                    .unwrap_or_else(|| j.video.title.clone()),
+                            ))
                             .child(div().text_xs().text_color(p.text2).child(format!("{} • format: {}", j.video.channel_name, j.format)))
                             .when(running, |d| {
                                 d.child(div().w_full().h(px(4.)).rounded_full().bg(p.hover).child(div().h_full().rounded_full().w(relative(j.progress.clamp(0.0, 1.0))).bg(p.accent)))

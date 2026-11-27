@@ -1,5 +1,5 @@
 //! Recommendations without an account: videos related to what was watched and
-//! searched in Stream Tube. Everything it starts from is the local history; the
+//! searched in Cachytube. Everything it starts from is the local history; the
 //! only requests are YouTube's ordinary "related videos" and search calls.
 use crate::api::innertube;
 use crate::api::types::{Item, VideoItem};
@@ -39,7 +39,11 @@ pub fn for_you() -> Vec<Item> {
     if history.is_empty() {
         return Vec::new();
     }
-    let watched: HashSet<String> = history.iter().map(|h| h.video.id.clone()).collect();
+    let watched: HashSet<String> = history
+        .iter()
+        .filter(|h| crate::store::is_fully_watched_progress(h.progress, h.duration))
+        .map(|h| h.video.id.clone())
+        .collect();
     // seeds: the latest long videos (one per channel, for variety) plus a couple older ones
     let mut channels = HashSet::new();
     let longs: Vec<&VideoItem> = history

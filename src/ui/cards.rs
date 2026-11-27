@@ -22,33 +22,81 @@ pub fn watched_progress(id: &str, cx: &App) -> Option<f32> {
     }
 }
 
-pub fn is_watched(id: &str, cx: &App) -> bool {
-    cx.try_global::<Watched>().map(|w| w.0.contains_key(id)).unwrap_or(false)
+/// True only when the video has been watched completely (not merely clicked or half-watched).
+pub fn is_fully_watched(id: &str, cx: &App) -> bool {
+    cx.try_global::<Watched>()
+        .and_then(|w| w.0.get(id).copied())
+        .is_some_and(|(p, d)| store::is_fully_watched_progress(p, d))
 }
 
-// ───────────────────────── DeArrow lazy lookups ─────────────────────────
+// ───────────────────────── DeArrow & Original-Title lazy lookups ─────────────────────────
 
 fn pending() -> &'static Mutex<HashSet<String>> {
     static P: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     P.get_or_init(Default::default)
 }
 
-/// Returns (title, thumbnail) possibly replaced by DeArrow.
+/// Event-driven coalescer for original-title arrivals: sleeps idle until a background
+/// worker resolves at least one title, then debounces 120ms and refreshes pages once
+/// (0 wakeups/sec when idle).
+fn request_original_title(video_id: &str, cx: &mut App) {
+    static TX: OnceLock<futures::channel::mpsc::UnboundedSender<()>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
+        cx.spawn(async move |cx| {
+            use futures::StreamExt;
+            while rx.next().await.is_some() {
+                cx.background_executor().timer(std::time::Duration::from_millis(120)).await;
+                while rx.try_recv().is_ok() {}
+                cx.update(|cx| crate::ui::app::refresh_all_pages(cx));
+            }
+        })
+        .detach();
+        tx
+    });
+
+    static CB: OnceLock<std::sync::Arc<dyn Fn() + Send + Sync>> = OnceLock::new();
+    let cb = CB
+        .get_or_init(|| {
+            let tx = tx.clone();
+            std::sync::Arc::new(move || {
+                let _ = tx.unbounded_send(());
+            })
+        })
+        .clone();
+    crate::api::services::enqueue_original_title(video_id, cb);
+}
+
+/// Returns the video's original untranslated title (never YouTube auto-translated),
+/// queuing a non-blocking stateless oEmbed lookup on cache miss.
+pub fn original_title(v: &VideoItem, cx: &mut App) -> String {
+    match crate::api::services::original_title_cached(&v.id) {
+        Some(Some(orig)) => orig,
+        Some(None) => v.title.clone(),
+        None => {
+            request_original_title(&v.id, cx);
+            v.title.clone()
+        }
+    }
+}
+
+/// Returns (title, thumbnail) with original untranslated titles enforced (and optional DeArrow).
 pub fn branded(v: &VideoItem, cx: &mut App) -> (String, String) {
     let s = store::settings_snapshot();
+    let base_title = original_title(v, cx);
     if !s.dearrow_titles && !s.dearrow_thumbnails {
-        return (v.title.clone(), v.thumbnail.clone());
+        return (base_title, v.thumbnail.clone());
     }
     match crate::api::services::branding_cached(&v.id) {
         Some(Some(b)) => {
-            let title = if s.dearrow_titles { b.title.clone().unwrap_or(v.title.clone()) } else { v.title.clone() };
+            let title = if s.dearrow_titles { b.title.clone().unwrap_or(base_title) } else { base_title };
             let thumb = match (s.dearrow_thumbnails, b.thumbnail_time) {
                 (true, Some(t)) => crate::api::services::dearrow_thumbnail_url(&v.id, t),
                 _ => v.thumbnail.clone(),
             };
             (title, thumb)
         }
-        Some(None) => (v.title.clone(), v.thumbnail.clone()),
+        Some(None) => (base_title, v.thumbnail.clone()),
         None => {
             let id = v.id.clone();
             if pending().lock().insert(id.clone()) {
@@ -57,11 +105,11 @@ pub fn branded(v: &VideoItem, cx: &mut App) -> (String, String) {
                     blocking(move || crate::api::services::dearrow_branding(&id2)).await;
                     // cached now; dropping the mark lets it be looked up again if the cache is trimmed
                     pending().lock().remove(&id);
-                    let _ = cx.update(|cx| cx.refresh_windows());
+                    let _ = cx.update(|cx| crate::ui::app::refresh_all_pages(cx));
                 })
                 .detach();
             }
-            (v.title.clone(), v.thumbnail.clone())
+            (base_title, v.thumbnail.clone())
         }
     }
 }
@@ -94,8 +142,6 @@ fn badge(v: &VideoItem, cx: &App) -> Option<AnyElement> {
         ("LIVE".into(), rgb(0xcc0000).into())
     } else if v.is_upcoming {
         ("UPCOMING".into(), hsla(0., 0., 0., 0.8))
-    } else if v.is_short && v.duration_text.is_none() {
-        ("SHORTS".into(), hsla(0., 0., 0., 0.8))
     } else {
         (v.duration_text.clone()?, hsla(0., 0., 0., 0.8))
     };
@@ -127,7 +173,6 @@ pub fn thumbnail(v: &VideoItem, url: String, w: Pixels, h: Pixels, radius: Pixel
         .overflow_hidden()
         .bg(p.surface)
         .child(img(SharedString::from(url)).size_full().object_fit(ObjectFit::Cover))
-        .child(crate::player::preview::slot_marker(&v.id, cx))
         .children(badge(v, cx))
         .when_some(progress.filter(|p| *p > 0.01), |d, pr| {
             d.child(
@@ -137,37 +182,49 @@ pub fn thumbnail(v: &VideoItem, url: String, w: Pixels, h: Pixels, radius: Pixel
                     .left_0()
                     .w_full()
                     .h(px(4.))
-                    .bg(hsla(0., 0., 0.6, 0.6))
-                    .child(div().h_full().w(relative(pr)).bg(p.accent)),
+                    .bg(rgba(0x160e22cc))
+                    .child(div().h_full().w(relative(pr)).child(bi_midnight_bar_fill(0.0, 1.0))),
             )
         })
 }
 
 pub fn video_menu_items(v: &VideoItem) -> Vec<MenuItem> {
     let mut items = Vec::new();
+    let display_title = crate::api::services::original_title_cached(&v.id)
+        .flatten()
+        .unwrap_or_else(|| v.title.clone());
+    let mut v_orig = v.clone();
+    v_orig.title = display_title.clone();
     {
-        let route = if v.is_short { Route::Shorts(Some(v.id.clone())) } else { Route::Watch { id: v.id.clone(), playlist: None, start: None } };
+        let route = Route::Watch { id: v.id.clone(), playlist: None, start: None };
+        let t = display_title.clone();
         items.push(MenuItem::new("app-window", "Open in new tab", move |window, cx| {
-            crate::ui::app::open_in_new_tab(route.clone(), false, window, cx)
+            crate::ui::app::open_in_new_tab_titled(route.clone(), Some(t.clone()), false, window, cx)
         }));
     }
-    let v1 = v.clone();
+    {
+        let t = display_title.clone();
+        items.push(MenuItem::new("copy", "Copy title", move |_, cx| {
+            copy_to_clipboard(t.clone(), cx);
+        }));
+    }
+    let v1 = v_orig.clone();
     items.push(MenuItem::new("list-plus", "Add to queue", move |_, cx| {
         crate::player::controller::enqueue(v1.clone(), cx);
         toast(cx, "Added to queue");
     }));
-    let v2 = v.clone();
+    let v2 = v_orig.clone();
     items.push(MenuItem::new("clock", "Save to Watch later", move |_, cx| {
         if let Some(wl) = store::playlists().into_iter().find(|p| p.protected && p.name == "Watch later") {
             store::playlist_add(wl.id, &v2);
             toast(cx, "Saved to Watch later");
         }
     }));
-    let v3 = v.clone();
+    let v3 = v_orig.clone();
     items.push(MenuItem::new("bookmark", "Save to playlist…", move |window, cx| {
         crate::ui::app::open_save_dialog(v3.clone(), window, cx);
     }));
-    let v4 = v.clone();
+    let v4 = v_orig;
     items.push(MenuItem::new("download", "Download", move |_, cx| {
         crate::downloads::start(v4.clone(), None, cx);
     }));
@@ -181,7 +238,7 @@ pub fn video_menu_items(v: &VideoItem) -> Vec<MenuItem> {
     }));
     let id2 = v.id.clone();
     items.push(MenuItem::new("globe", "Open on YouTube", move |_, _| {
-        let _ = open::that(format!("https://www.youtube.com/watch?v={id2}"));
+        let _ = open::that(format!("https://www.youtube.com/watch?v={id2}#cachytube-browser"));
     }));
     if let Some(cid) = v.channel_id.clone() {
         let name = v.channel_name.clone();
@@ -208,7 +265,7 @@ pub fn video_menu_items(v: &VideoItem) -> Vec<MenuItem> {
 }
 
 fn is_watched_in_history(id: &str) -> bool {
-    store::progress_map().contains_key(id)
+    store::history_progress_for(id).is_some()
 }
 
 fn more_button(id: SharedString, v: &VideoItem, cx: &App) -> Stateful<Div> {
@@ -221,7 +278,7 @@ fn more_button(id: SharedString, v: &VideoItem, cx: &App) -> Stateful<Div> {
         .items_center()
         .justify_center()
         .size_8()
-        .rounded_full()
+        .rounded_sm()
         .cursor_pointer()
         .hover(move |s| s.bg(p.hover))
         .child(icon("ellipsis-vertical").size_4().text_color(p.text))
@@ -230,6 +287,15 @@ fn more_button(id: SharedString, v: &VideoItem, cx: &App) -> Stateful<Div> {
             cx.stop_propagation();
             open_menu(ev.position(), video_menu_items(&v), window, cx);
         })
+}
+
+/// Middle or right click on a video: open it in a tab behind the current one.
+fn open_in_background_tab(route: &Route, title: &str) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+    let (route, title) = (route.clone(), title.to_string());
+    move |_, window, cx| {
+        cx.stop_propagation();
+        crate::ui::app::open_in_new_tab_titled(route.clone(), Some(title.clone()), false, window, cx);
+    }
 }
 
 fn watch_route(v: &VideoItem) -> Route {
@@ -242,18 +308,14 @@ fn watch_route(v: &VideoItem) -> Route {
 /// so playback begins almost immediately on click.
 fn prefetch_hover(id: &str) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
     let id = id.to_string();
-    move |hovered, _, cx| {
+    move |hovered, _, _| {
         if *hovered {
             crate::api::streams::prefetch_on_hover(&id);
         }
-        crate::player::preview::hover(&id, *hovered, cx);
     }
 }
 
 pub fn video_card(v: &VideoItem, width: Pixels, show_channel: bool, cx: &mut App) -> AnyElement {
-    if v.is_short {
-        return shorts_card(v, width.min(px(240.)), cx);
-    }
     let p = pal(cx);
     let (title, thumb) = branded(v, cx);
     let h = width * (9. / 16.);
@@ -261,21 +323,28 @@ pub fn video_card(v: &VideoItem, width: Pixels, show_channel: bool, cx: &mut App
     let channel_route = v.channel_id.clone().map(Route::Channel);
     let meta = meta_line(v);
     let show_avatar = show_channel && !store::settings_snapshot().hide_channel_avatars;
+    let title_id = SharedString::from(format!("vct-{}", v.id));
     div()
         .id(SharedString::from(format!("vc-{}", v.id)))
         .on_hover(prefetch_hover(&v.id))
         .flex()
         .flex_col()
         .w(width)
-        .gap_3()
+        .gap_2()
         .cursor_pointer()
         .group("card")
-        .on_click(move |_, window, cx| navigate(route.clone(), window, cx))
+        .on_mouse_down(MouseButton::Middle, open_in_background_tab(&route, &title))
+        .on_mouse_down(MouseButton::Right, open_in_background_tab(&route, &title))
+        .on_click(move |ev, window, cx| {
+            if !crate::ui::widgets::was_drag_select(ev) && !gpui_kit::base::TextSelection::has_selection(window, cx) {
+                navigate(route.clone(), window, cx);
+            }
+        })
         .child(thumbnail(v, thumb, width, h, px(12.), cx))
         .child(
             div()
                 .flex()
-                .gap_3()
+                .gap_2()
                 .w_full()
                 .when(show_avatar, |d| {
                     let cr = channel_route.clone();
@@ -288,7 +357,7 @@ pub fn video_card(v: &VideoItem, width: Pixels, show_channel: bool, cx: &mut App
                                     navigate(r, window, cx);
                                 }
                             })
-                            .child(avatar(v.channel_avatar.as_deref(), px(36.), &v.channel_name, cx)),
+                            .child(avatar(v.channel_avatar.as_deref(), px(34.), &v.channel_name, cx)),
                     )
                 })
                 .child(
@@ -304,7 +373,8 @@ pub fn video_card(v: &VideoItem, width: Pixels, show_channel: bool, cx: &mut App
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.text)
                                 .line_clamp(2)
-                                .child(title),
+                                .cursor_text()
+                                .child(crate::ui::widgets::SelectableLabel::new(title_id, title, cx)),
                         )
                         .when(show_channel && !v.channel_name.is_empty(), |d| {
                             let cr = channel_route.clone();
@@ -331,45 +401,6 @@ pub fn video_card(v: &VideoItem, width: Pixels, show_channel: bool, cx: &mut App
         .into_any_element()
 }
 
-pub fn shorts_card(v: &VideoItem, width: Pixels, cx: &mut App) -> AnyElement {
-    let p = pal(cx);
-    let (title, thumb) = branded(v, cx);
-    let id = v.id.clone();
-    let h = width * (16. / 9.);
-    div()
-        .id(SharedString::from(format!("sc-{}", v.id)))
-        .flex()
-        .flex_col()
-        .w(width)
-        .gap_2()
-        .cursor_pointer()
-        .on_click(move |_, window, cx| {
-            let route = if store::settings_snapshot().shorts_in_player {
-                Route::Watch { id: id.clone(), playlist: None, start: None }
-            } else {
-                Route::Shorts(Some(id.clone()))
-            };
-            navigate(route, window, cx)
-        })
-        .child(thumbnail(v, thumb, width, h, px(12.), cx))
-        .child(
-            div()
-                .flex()
-                .gap_1()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).line_clamp(2).child(title))
-                        .when_some(v.views_text.clone(), |d, vt| d.child(div().text_xs().text_color(p.text2).child(vt))),
-                )
-                .child(more_button(SharedString::from(format!("sm-{}", v.id)), v, cx)),
-        )
-        .into_any_element()
-}
-
 // ───────────────────────── list row (search results) ─────────────────────────
 
 pub fn video_row(v: &VideoItem, thumb_w: Pixels, cx: &mut App) -> AnyElement {
@@ -378,6 +409,8 @@ pub fn video_row(v: &VideoItem, thumb_w: Pixels, cx: &mut App) -> AnyElement {
     let route = watch_route(v);
     let channel_route = v.channel_id.clone().map(Route::Channel);
     let meta = meta_line(v);
+    let title_id = SharedString::from(format!("vrt-{}", v.id));
+    let snip_id = SharedString::from(format!("vrs-{}", v.id));
     div()
         .id(SharedString::from(format!("vr-{}", v.id)))
         .on_hover(prefetch_hover(&v.id))
@@ -385,7 +418,13 @@ pub fn video_row(v: &VideoItem, thumb_w: Pixels, cx: &mut App) -> AnyElement {
         .gap_4()
         .w_full()
         .cursor_pointer()
-        .on_click(move |_, window, cx| navigate(route.clone(), window, cx))
+        .on_mouse_down(MouseButton::Middle, open_in_background_tab(&route, &title))
+        .on_mouse_down(MouseButton::Right, open_in_background_tab(&route, &title))
+        .on_click(move |ev, window, cx| {
+            if !crate::ui::widgets::was_drag_select(ev) && !gpui_kit::base::TextSelection::has_selection(window, cx) {
+                navigate(route.clone(), window, cx);
+            }
+        })
         .child(thumbnail(v, thumb, thumb_w, thumb_w * (9. / 16.), px(12.), cx))
         .child(
             div()
@@ -398,7 +437,15 @@ pub fn video_row(v: &VideoItem, thumb_w: Pixels, cx: &mut App) -> AnyElement {
                     div()
                         .flex()
                         .gap_2()
-                        .child(div().flex_1().text_lg().text_color(p.text).line_clamp(2).child(title))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_lg()
+                                .text_color(p.text)
+                                .line_clamp(2)
+                                .cursor_text()
+                                .child(crate::ui::widgets::SelectableLabel::new(title_id, title, cx)),
+                        )
                         .child(more_button(SharedString::from(format!("vrm-{}", v.id)), v, cx)),
                 )
                 .child(div().text_xs().text_color(p.text2).child(meta))
@@ -425,7 +472,14 @@ pub fn video_row(v: &VideoItem, thumb_w: Pixels, cx: &mut App) -> AnyElement {
                     )
                 })
                 .when_some(v.description_snippet.clone(), |d, s| {
-                    d.child(div().text_xs().text_color(p.text2).line_clamp(2).child(s))
+                    d.child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text2)
+                            .line_clamp(2)
+                            .cursor_text()
+                            .child(crate::ui::widgets::SelectableLabel::new(snip_id, s, cx)),
+                    )
                 }),
         )
         .into_any_element()
@@ -436,6 +490,7 @@ pub fn compact_row(v: &VideoItem, active: bool, on_click: Option<Arc<dyn Fn(&mut
     let p = pal(cx);
     let (title, thumb) = branded(v, cx);
     let route = watch_route(v);
+    let title_id = SharedString::from(format!("crt-{}", v.id));
     div()
         .id(SharedString::from(format!("cr-{}", v.id)))
         .on_hover(prefetch_hover(&v.id))
@@ -443,13 +498,20 @@ pub fn compact_row(v: &VideoItem, active: bool, on_click: Option<Arc<dyn Fn(&mut
         .gap_2()
         .w_full()
         .p_1()
-        .rounded_lg()
+        .rounded_sm()
         .cursor_pointer()
         .when(active, |d| d.bg(p.hover))
-        .hover(move |s| s.bg(p.surface))
-        .on_click(move |_, window, cx| match &on_click {
-            Some(f) => f(window, cx),
-            None => navigate(route.clone(), window, cx),
+        .hover(move |s| s.bg(p.surface2))
+        .on_mouse_down(MouseButton::Middle, open_in_background_tab(&route, &title))
+        .on_mouse_down(MouseButton::Right, open_in_background_tab(&route, &title))
+        .on_click(move |ev, window, cx| {
+            if crate::ui::widgets::was_drag_select(ev) || gpui_kit::base::TextSelection::has_selection(window, cx) {
+                return;
+            }
+            match &on_click {
+                Some(f) => f(window, cx),
+                None => navigate(route.clone(), window, cx),
+            }
         })
         .child(thumbnail(v, thumb, px(168.), px(94.), px(8.), cx))
         .child(
@@ -459,7 +521,15 @@ pub fn compact_row(v: &VideoItem, active: bool, on_click: Option<Arc<dyn Fn(&mut
                 .flex_1()
                 .min_w_0()
                 .gap_1()
-                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).line_clamp(2).child(title))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text)
+                        .line_clamp(2)
+                        .cursor_text()
+                        .child(crate::ui::widgets::SelectableLabel::new(title_id, title, cx)),
+                )
                 .child(div().text_xs().text_color(p.text2).truncate().child(v.channel_name.clone()))
                 .child(div().text_xs().text_color(p.text2).truncate().child(meta_line(v))),
         )
@@ -531,7 +601,7 @@ pub fn subscribe_button(id: SharedString, c: &ChannelItem, subscribed: bool, cx:
         .gap_2()
         .h_9()
         .px_4()
-        .rounded_full()
+        .rounded_sm()
         .cursor_pointer()
         .text_sm()
         .font_weight(FontWeight::MEDIUM)
@@ -614,14 +684,14 @@ pub fn playlist_thumb(thumb: Option<String>, count: Option<String>, w: Pixels, h
                 .left(px(12.))
                 .right(px(12.))
                 .h_4()
-                .rounded_t_lg()
+                .rounded_t_sm()
                 .bg(p.hover),
         )
         .child(
             div()
                 .relative()
                 .size_full()
-                .rounded_xl()
+                .rounded_sm()
                 .overflow_hidden()
                 .bg(p.surface)
                 .when_some(thumb, |d, t| d.child(img(SharedString::from(t)).size_full().object_fit(ObjectFit::Cover)))
@@ -680,15 +750,20 @@ pub fn grid_item(item: &Item, width: Pixels, show_channel: bool, cx: &mut App) -
 /// Grid layout: computes columns from available width.
 pub fn grid(items: Vec<AnyElement>, _avail: Pixels) -> Div {
     let gy = match store::settings_snapshot().density.as_str() {
-        "compact" => 20.,
-        "comfortable" => 48.,
-        _ => 36.,
+        "compact" => 16.,
+        "comfortable" => 36.,
+        _ => 24.,
     };
     div().flex().flex_wrap().gap_x_4().gap_y(px(gy)).w_full().children(items)
 }
 
 pub fn grid_columns(avail: Pixels, min_card: f32) -> (usize, Pixels) {
-    let cfg = store::settings_snapshot().grid_columns as usize;
+    grid_columns_fixed(avail, min_card, store::settings_snapshot().grid_columns)
+}
+
+/// Columns and card width for `avail`; `cfg` columns, or as many as fit when 0.
+pub fn grid_columns_fixed(avail: Pixels, min_card: f32, cfg: u32) -> (usize, Pixels) {
+    let cfg = cfg as usize;
     let gap = 16.0;
     let w: f32 = avail.into();
     let cols = if cfg > 0 { cfg } else { (((w + gap) / (min_card + gap)).floor() as usize).clamp(1, 6) };

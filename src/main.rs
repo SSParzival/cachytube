@@ -1,7 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod api;
 mod assets;
-mod display;
 mod perf;
 mod recommend;
 mod downloads;
@@ -9,6 +8,8 @@ mod feed;
 mod import;
 mod links;
 mod locale;
+mod mem;
+mod mpris;
 mod player;
 mod store;
 mod ui;
@@ -18,42 +19,6 @@ use gpui_kit::*;
 
 /// Window placement from the last session (size, position, maximized), or a
 /// centered default sized to the screen.
-fn saved_window_bounds(cx: &App) -> WindowBounds {
-    if let Some(v) = store::kv_get("window").and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()) {
-        let f = |k: &str| v.get(k).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
-        let (w, h) = (f("w"), f("h"));
-        if w >= 640.0 && h >= 400.0 {
-            let b = Bounds::new(point(px(f("x")), px(f("y"))), size(px(w), px(h)));
-            // ignore positions that are no longer on any display
-            let visible = cx.displays().iter().any(|d| d.bounds().intersects(&b));
-            if visible {
-                return if v.get("maximized").and_then(|m| m.as_bool()).unwrap_or(false) {
-                    WindowBounds::Maximized(b)
-                } else {
-                    WindowBounds::Windowed(b)
-                };
-            }
-        }
-    }
-    let display = cx.primary_display().map(|d| d.bounds().size).unwrap_or(size(px(1600.), px(1000.)));
-    let sz = size((display.width * 0.82).min(px(1600.)), (display.height * 0.85).min(px(1000.)));
-    WindowBounds::Windowed(Bounds::centered(None, sz, cx))
-}
-
-pub fn save_window_bounds(window: &Window) {
-    let (b, maximized) = match window.window_bounds() {
-        WindowBounds::Windowed(b) => (b, false),
-        WindowBounds::Maximized(b) => (b, true),
-        WindowBounds::Fullscreen(b) => (b, false),
-    };
-    let v = serde_json::json!({
-        "x": f32::from(b.origin.x), "y": f32::from(b.origin.y),
-        "w": f32::from(b.size.width), "h": f32::from(b.size.height),
-        "maximized": maximized,
-    });
-    store::kv_set("window", &v.to_string());
-}
-
 fn main() {
     perf::mark("main");
     // the local stream proxy must never be reached through the user's proxy
@@ -65,41 +30,53 @@ fn main() {
     perf::init();
     store::init();
     perf::mark("store");
-    display::choose();
-    perf::mark("display");
     // one running app: a second launch (e.g. a clicked streamtube: link) hands over and exits
     let arg = std::env::args().nth(1).unwrap_or_default();
-    if !display::relaunched() && links::forward_to_running(&arg) {
+    if links::forward_to_running(&arg) {
         return;
     }
     let incoming = links::listen();
     perf::mark("links");
-    gpui_kit::application()
+    // kept to hide the pointer over an idle video (gpui only does that while typing)
+    let platform = gpui_kit::platform::current_platform(false);
+    ui::set_platform(platform.clone());
+    gpui_kit::Application::with_platform(platform)
         .with_assets(assets::Assets)
         .with_http_client(ui::UreqHttp::new())
         .run(|cx: &mut App| {
             perf::mark("gpui running");
             gpui_kit::init(cx);
             perf::mark("gpui_kit init");
-            player::preview::init(cx);
-            perf::mark("preview init");
             cx.set_global(ui::Pal::new(true, store::settings_snapshot().accent));
             ui::apply_theme(None, cx);
             player::controller::init(cx);
             perf::mark("player init");
             let opts = WindowOptions {
-                window_bounds: Some(saved_window_bounds(cx)),
-                titlebar: Some(TitlebarOptions { title: Some("Stream Tube".into()), appears_transparent: true, ..Default::default() }),
+                // always opens maximized; the size it restores to is 80% of the screen
+                window_bounds: Some(WindowBounds::Maximized({
+                    let screen = cx.primary_display().map(|d| d.bounds().size).unwrap_or(size(px(1600.), px(900.)));
+                    Bounds::centered(None, size(screen.width * 0.8, screen.height * 0.8), cx)
+                })),
+                titlebar: Some(TitlebarOptions { title: Some("Cachytube".into()), appears_transparent: true, ..Default::default() }),
                 window_min_size: Some(size(px(720.), px(480.))),
+                // GPUI draws an inactive window at most ~30 times a second: a video watched
+                // on one monitor while working on the other ran at a quarter of 2x 60 fps.
+                // Frames are only drawn when something changed, so idle costs nothing.
+                inactive_frame_interval: None,
+                // matches cachytube.desktop, so KDE shows the right icon and pins it
+                app_id: Some("cachytube".into()),
                 ..Default::default()
             };
             gpui_kit::open_window(opts, cx, |window, cx| {
                 ui::apply_theme(Some(window), cx);
-                cx.new(|cx| ui::app::AppView::new(window, cx))
+                let app = cx.new(|cx| ui::app::AppView::new(window, cx));
+                cx.new(|_| ui::app::Shell::new(app))
             })
             .expect("failed to open window");
             perf::mark("window open");
-            ui::app_icon::apply(cx);
+            // Pre-warm visitor data and libmpv in the background so the first video starts immediately.
+            api::streams::prewarm_visitor();
+            player::controller::prewarm(cx);
             links::register_scheme();
             perf::mark("icon");
             if let Some(mut rx) = incoming {
@@ -112,20 +89,28 @@ fn main() {
                             let _ = main.update(cx, |_, window, cx| {
                                 ui::app::restore_window(window);
                                 window.activate_window();
-                                if let Some(route) = ui::app::route_from_link(&arg) {
-                                    ui::app::navigate(route, window, cx);
-                                }
+                                ui::app::open_external_link(&arg, window, cx);
                             });
                         });
                     }
                 })
                 .detach();
             }
+            // desktop media controls: panel, window preview, media and headphone keys
+            let mut media = mpris::start();
+            cx.spawn(async move |cx| {
+                use futures::StreamExt;
+                while let Some(cmd) = media.next().await {
+                    cx.update(|cx| ui::app::media_command(cmd, cx));
+                }
+            })
+            .detach();
             cx.on_window_closed(|cx, _| {
                 // the picture-in-picture window alone doesn't keep the app running
                 let pip = ui::pip::handle(cx);
                 if cx.windows().iter().all(|w| Some(*w) == pip) {
-                    player::controller::player(cx).update(cx, |p, _| p.save_progress(true));
+                    ui::app::save_session_tabs(cx);
+                    player::controller::save_and_shutdown_all(cx);
                     cx.quit();
                 }
             })

@@ -1,5 +1,7 @@
 //! Shared page helpers.
 use super::*;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 pub enum Load<T> {
     Loading,
@@ -22,14 +24,152 @@ impl<T> Load<T> {
     }
 }
 
-/// Vertical scroll container used by every page, with a scrollbar that can be
-/// dragged (or clicked on its track) and keyboard scrolling (see [`scroll_page_key`]).
-pub fn page_scroll(id: &'static str, handle: &ScrollHandle) -> PageScroll {
-    ACTIVE_PAGE.with(|a| *a.borrow_mut() = Some((id, handle.clone())));
-    PageScroll {
-        inner: div().id(id).size_full().overflow_y_scroll().track_scroll(handle).child(smooth_scroll(id, handle.clone())),
-        handle: handle.clone(),
+/// A page's scroll position plus its smooth-scroll state. Derefs to the
+/// [`ScrollHandle`], so it is used like one.
+#[derive(Clone, Default)]
+pub struct PageScrollHandle {
+    handle: ScrollHandle,
+    glide: Rc<RefCell<Glide>>,
+}
+
+impl std::ops::Deref for PageScrollHandle {
+    type Target = ScrollHandle;
+    fn deref(&self) -> &ScrollHandle {
+        &self.handle
     }
+}
+
+/// A mouse-wheel or keyboard glide towards `target` (offset.y, <= 0).
+#[derive(Default)]
+struct Glide {
+    /// the offset before the wheel event being handled moved it
+    before: f32,
+    target: f32,
+    /// the offset the glide set last; anything else moving the page stops it
+    shown: f32,
+    running: bool,
+    /// the page view, re-rendered on every glide frame
+    view: Option<EntityId>,
+}
+
+/// How quickly a glide settles: ~63% of the way every TAU seconds.
+const GLIDE_TAU: f32 = 0.045;
+/// Mouse-wheel notches move a bit further than gpui's line step.
+const WHEEL_BOOST: f32 = 1.4;
+
+impl PageScrollHandle {
+    fn offset_y(&self) -> f32 {
+        self.handle.offset().y.into()
+    }
+
+    fn set_offset_y(&self, y: f32) {
+        self.handle.set_offset(point(self.handle.offset().x, px(y)));
+    }
+
+    fn max_y(&self) -> f32 {
+        f32::from(self.handle.max_offset().y).max(0.0)
+    }
+
+    /// Glides `delta` pixels (positive towards the top), adding to a glide in progress.
+    fn glide_by(&self, delta: f32, window: &mut Window) {
+        let now = self.offset_y();
+        let mut g = self.glide.borrow_mut();
+        let from = if g.running { g.target } else { now };
+        g.target = (from + delta).clamp(-self.max_y(), 0.0);
+        if !g.running {
+            g.running = true;
+            g.shown = now;
+            let this = self.clone();
+            let at = std::time::Instant::now();
+            window.on_next_frame(move |window, cx| this.step(at, window, cx));
+        }
+    }
+
+    fn step(&self, last: std::time::Instant, window: &mut Window, cx: &mut App) {
+        let at = std::time::Instant::now();
+        let cur = self.offset_y();
+        let (next, view) = {
+            let mut g = self.glide.borrow_mut();
+            if !g.running || (cur - g.shown).abs() > 0.5 {
+                // something else moved the page (the scrollbar, a jump to the top): it wins
+                g.running = false;
+                return;
+            }
+            // the page may have grown or shrunk since the glide began
+            g.target = g.target.clamp(-self.max_y(), 0.0);
+            let next = glide_position(cur, g.target, at.duration_since(last).as_secs_f32());
+            g.shown = next;
+            g.running = next != g.target;
+            (next, g.view)
+        };
+        self.set_offset_y(next);
+        if let Some(view) = view {
+            cx.notify(view);
+        }
+        if self.glide.borrow().running {
+            let this = self.clone();
+            window.on_next_frame(move |window, cx| this.step(at, window, cx));
+        }
+    }
+}
+
+/// Where a glide from `cur` to `target` is after `dt` seconds (exponential ease-out).
+fn glide_position(cur: f32, target: f32, dt: f32) -> f32 {
+    let gap = target - cur;
+    if gap.abs() < 0.5 {
+        return target;
+    }
+    cur + gap * (1.0 - (-dt.min(0.05) / GLIDE_TAU).exp())
+}
+
+/// Vertical scroll container used by every page, with a scrollbar that can be
+/// dragged (or clicked on its track), mouse-wheel scrolling that glides instead
+/// of jumping, and keyboard scrolling (see [`scroll_page_key`]).
+pub fn page_scroll(id: &'static str, handle: &PageScrollHandle) -> PageScroll {
+    ACTIVE_PAGE.with(|a| *a.borrow_mut() = Some(handle.clone()));
+    let wheel = handle.clone();
+    PageScroll {
+        inner: div()
+            .id(id)
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&handle.handle)
+            // gpui has already moved the page by the whole step (its listener on this
+            // element runs first): put it back and glide there instead. Touchpads
+            // scroll smoothly by themselves and pass through.
+            .on_scroll(move |ev, window, _| {
+                if ev.delta.precise() {
+                    wheel.glide.borrow_mut().running = false;
+                    return;
+                }
+                let before = wheel.glide.borrow().before;
+                let moved = wheel.offset_y() - before;
+                if moved.abs() > 0.01 {
+                    wheel.set_offset_y(before);
+                    wheel.glide_by(moved * WHEEL_BOOST, window);
+                }
+            })
+            .child(glide_probe(handle.clone())),
+        handle: handle.handle.clone(),
+    }
+}
+
+/// Records the page offset before each wheel event moves it, and the page view to repaint.
+fn glide_probe(page: PageScrollHandle) -> impl IntoElement {
+    let probe = page.clone();
+    canvas(
+        move |_, window, _| page.glide.borrow_mut().view = Some(window.current_view()),
+        move |_, _, window, _| {
+            window.on_mouse_event(move |_: &ScrollEvent, phase, _, _| {
+                if phase == DispatchPhase::Capture {
+                    let y = probe.offset_y();
+                    probe.glide.borrow_mut().before = y;
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_0()
 }
 
 /// A page's scroll area. The scrollbar is added after the page's content so it
@@ -60,110 +200,26 @@ impl RenderOnce for PageScroll {
 
 thread_local! {
     /// the page scroll area drawn last, which is the page on screen
-    static ACTIVE_PAGE: std::cell::RefCell<Option<(&'static str, ScrollHandle)>> = const { std::cell::RefCell::new(None) };
-    static GLIDES: std::cell::RefCell<std::collections::HashMap<&'static str, Glide>> = Default::default();
-}
-
-struct Glide {
-    /// where the page is drawn now / where it's heading (offset.y, <= 0)
-    shown: f32,
-    target: f32,
-    last: std::time::Instant,
-    /// the last wheel event came from a touchpad
-    precise: bool,
-    /// a mouse wheel moved the page since the last frame (anything else that
-    /// moves it, like dragging the scrollbar, is followed exactly)
-    wheel: bool,
+    static ACTIVE_PAGE: RefCell<Option<PageScrollHandle>> = const { RefCell::new(None) };
 }
 
 /// Scrolls the page on screen for PageUp/PageDown, Home/End, the arrow keys and
 /// Space / Shift+Space. Returns false when the key isn't a scrolling key.
 pub fn scroll_page_key(key: &str, shift: bool, window: &mut Window) -> bool {
-    let Some((id, handle)) = ACTIVE_PAGE.with(|a| a.borrow().clone()) else { return false };
-    let view: f32 = handle.bounds().size.height.into();
-    let max: f32 = handle.max_offset().y.into();
-    let page = (view * 0.85).max(100.0);
+    let Some(page) = ACTIVE_PAGE.with(|a| a.borrow().clone()) else { return false };
+    let view: f32 = page.bounds().size.height.into();
+    let step = (view * 0.85).max(100.0);
     let delta = match (key, shift) {
-        ("pagedown", _) | ("space", false) => -page,
-        ("pageup", _) | ("space", true) => page,
+        ("pagedown", _) | ("space", false) => -step,
+        ("pageup", _) | ("space", true) => step,
         ("down", _) => -80.0,
         ("up", _) => 80.0,
         ("home", _) => f32::INFINITY,
         ("end", _) => f32::NEG_INFINITY,
         _ => return false,
     };
-    let now: f32 = handle.offset().y.into();
-    GLIDES.with(|g| {
-        let mut g = g.borrow_mut();
-        let st = g.entry(id).or_insert(Glide { shown: now, target: now, last: std::time::Instant::now(), precise: false, wheel: false });
-        // from where it's already heading, so repeated presses add up
-        let from = if (st.target - now).abs() > 0.5 && !st.precise { st.target } else { now };
-        st.precise = false;
-        st.target = (from + delta).clamp(-max.max(0.0), 0.0);
-        st.shown = now;
-        st.last = std::time::Instant::now();
-    });
-    window.refresh();
+    page.glide_by(delta, window);
     true
-}
-
-/// Mouse-wheel scrolling that glides instead of jumping a fixed step per notch.
-/// gpui moves the page by the whole step; this notices the jump, keeps it as the
-/// target and eases the visible position there over the next frames. Touchpad
-/// scrolling is already smooth and passes through untouched.
-fn smooth_scroll(id: &'static str, handle: ScrollHandle) -> impl IntoElement {
-    /// how quickly it settles: ~63% of the way every TAU
-    const TAU: f32 = 0.045;
-    /// mouse-wheel notches move a bit further than gpui's line step
-    const WHEEL_BOOST: f32 = 1.4;
-    canvas(
-        move |_, window, _| {
-            let now = std::time::Instant::now();
-            let actual: f32 = handle.offset().y.into();
-            let max: f32 = handle.max_offset().y.into();
-            GLIDES.with(|g| {
-                let mut g = g.borrow_mut();
-                let st = g.entry(id).or_insert(Glide { shown: actual, target: actual, last: now, precise: false, wheel: false });
-                let wheel = std::mem::take(&mut st.wheel);
-                let moved = actual - st.shown;
-                if moved.abs() > 0.01 {
-                    // something moved the page since the last frame
-                    if st.precise || !wheel || moved.abs() > 3000.0 {
-                        // touchpad, the scrollbar, or a jump (new page, scroll to top): follow it exactly
-                        *st = Glide { shown: actual, target: actual, last: now, precise: st.precise, wheel: false };
-                        return;
-                    }
-                    st.target = (st.target + moved * WHEEL_BOOST).clamp(-max.max(0.0), 0.0);
-                }
-                let gap = st.target - st.shown;
-                if gap.abs() < 0.5 {
-                    st.shown = st.target;
-                } else {
-                    let dt = now.duration_since(st.last).as_secs_f32().min(0.05);
-                    st.shown += gap * (1.0 - (-dt / TAU).exp());
-                    window.request_animation_frame();
-                }
-                st.last = now;
-                if (st.shown - actual).abs() > 0.01 {
-                    handle.set_offset(point(handle.offset().x, px(st.shown)));
-                }
-            });
-        },
-        move |_, _, window, _| {
-            window.on_mouse_event(move |ev: &ScrollEvent, phase, _, _| {
-                if phase == DispatchPhase::Capture {
-                    GLIDES.with(|g| {
-                        if let Some(st) = g.borrow_mut().get_mut(id) {
-                            st.precise = ev.delta.precise();
-                            st.wheel = true;
-                        }
-                    });
-                }
-            });
-        },
-    )
-    .absolute()
-    .size_0()
 }
 
 /// A scroll area inside a page (queue, chat, chapters). gpui hands a wheel event
@@ -349,8 +405,280 @@ fn open_link(url: &str, window: &mut Window, cx: &mut App) {
     }
 }
 
+thread_local! {
+    /// Position of the latest left-mouse-down inside the page area, used to tell a
+    /// drag-selection (> 4px) apart from a normal click without 1px-jitter false positives.
+    static LAST_LMB_DOWN: std::cell::Cell<Option<Point<Pixels>>> = const { std::cell::Cell::new(None) };
+    /// Monotonic document order for SelectableLabel participants, never reset: cached
+    /// views replay last frame's registrations, so restarting the count would collide.
+    static SELECTION_DOC_ORDER: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+}
+
+fn next_selection_order() -> u64 {
+    SELECTION_DOC_ORDER.with(|c| {
+        let v = c.get();
+        c.set(v.saturating_add(1));
+        v
+    })
+}
+
+pub fn record_lmb_down(pos: Point<Pixels>) {
+    LAST_LMB_DOWN.with(|c| c.set(Some(pos)));
+}
+
+/// Returns true when a click's release position moved > 4px from its mouse-down (drag selection)
+/// or is a multi-click (double/triple-click word/line select), so clickable cards do not navigate.
+pub fn was_drag_select(ev: &ClickEvent) -> bool {
+    if ev.click_count() >= 2 {
+        return true;
+    }
+    let Some(down) = LAST_LMB_DOWN.with(|c| c.get()) else { return false };
+    let pos = ev.position();
+    let dx: f32 = (pos.x - down.x).into();
+    let dy: f32 = (pos.y - down.y).into();
+    dx.abs() + dy.abs() > 4.0
+}
+
+/// Lightweight selectable plain text that works cleanly under `.line_clamp(...)`,
+/// `.truncate()`, and `.cached(...)` pages by registering in the window's active
+/// selection scope with the exact laid-out text (`layout.text()`) and projecting
+/// on copy even before the post-MouseUp paint runs.
+pub struct SelectableLabel {
+    id: ElementId,
+    text: SharedString,
+    styled: StyledText,
+    selection_color: Hsla,
+}
+
+impl SelectableLabel {
+    pub fn new(id: impl Into<ElementId>, text: impl Into<SharedString>, cx: &App) -> Self {
+        let text = text.into();
+        let selection_color = pal(cx).selection;
+        Self {
+            id: id.into(),
+            styled: StyledText::new(text.clone()),
+            text,
+            selection_color,
+        }
+    }
+}
+
+struct OwnedLabelSelection {
+    handle: gpui_kit::base::TextSelectionHandle,
+    last_text: SharedString,
+    last_run: std::rc::Rc<std::cell::RefCell<Option<gpui_kit::base::TextSelectionRun>>>,
+    _refresh: Subscription,
+}
+
+impl IntoElement for SelectableLabel {
+    type Element = Self;
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for SelectableLabel {
+    type RequestLayoutState = (
+        gpui_kit::base::TextSelectionHandle,
+        std::rc::Rc<std::cell::RefCell<Option<gpui_kit::base::TextSelectionRun>>>,
+        u64,
+    );
+    type PrepaintState = Hitbox;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let owner_view = window.current_view();
+        let (handle, last_run) = window.with_element_state(
+            global_id.expect("SelectableLabel must have an element id"),
+            |retained: Option<OwnedLabelSelection>, _window| {
+                let mut retained = retained.unwrap_or_else(|| {
+                    let handle = gpui_kit::base::TextSelectionHandle::new(self.text.clone(), cx);
+                    let last_run: std::rc::Rc<std::cell::RefCell<Option<gpui_kit::base::TextSelectionRun>>> =
+                        std::rc::Rc::new(std::cell::RefCell::new(None));
+                    // Project directly from the latest laid-out run on Ctrl+C so copying
+                    // right after MouseUp always gets the exact selected substring even
+                    // before the next paint pass runs.
+                    let copy_run = last_run.clone();
+                    let copy_handle = handle.clone();
+                    handle.copy_with(
+                        move |cx| {
+                            let Some(run) = copy_run.borrow().clone() else {
+                                return String::new();
+                            };
+                            let proj = copy_handle.update_runs(&[run.clone()], cx);
+                            proj.ranges()
+                                .first()
+                                .and_then(|r| r.clone())
+                                .and_then(|r| run.text().get(r).map(str::to_string))
+                                .unwrap_or_default()
+                        },
+                        cx,
+                    );
+                    // repaint the page holding this label when its part of the selection changes
+                    // (notifying the page is enough; a window refresh would re-render every view)
+                    let refresh = handle.subscribe(
+                        move |event, cx| {
+                            if matches!(
+                                event,
+                                gpui_kit::base::TextSelectionEvent::SelectionChanged(_)
+                                    | gpui_kit::base::TextSelectionEvent::Cleared
+                            ) {
+                                cx.notify(owner_view);
+                            }
+                        },
+                        cx,
+                    );
+                    OwnedLabelSelection {
+                        handle,
+                        last_text: self.text.clone(),
+                        last_run,
+                        _refresh: refresh,
+                    }
+                });
+                if retained.last_text != self.text {
+                    retained.last_text = self.text.clone();
+                    retained.handle.set_fallback_copy_text(self.text.clone(), cx);
+                }
+                ((retained.handle.clone(), retained.last_run.clone()), retained)
+            },
+        );
+        let doc_order = next_selection_order();
+        let (layout_id, ()) = self.styled.request_layout(global_id, inspector_id, window, cx);
+        (layout_id, (handle, last_run, doc_order))
+    }
+
+    fn prepaint(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let (handle, _, doc_order) = state;
+        self.styled.prepaint(global_id, inspector_id, bounds, &mut (), window, cx);
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        // Register in the window's active default selection scope (no custom unactivated scope!)
+        let registration = gpui_kit::base::TextSelectionRegistration::new(hitbox.clone(), bounds)
+            .with_document_order(*doc_order)
+            .with_text_bounds(vec![bounds])
+            .with_rendered_element(handle, window, cx);
+        handle.register(registration, window, cx);
+        hitbox
+    }
+
+    fn paint(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        hitbox: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let (handle, last_run, doc_order) = state;
+        window.set_cursor_style(CursorStyle::IBeam, hitbox);
+        let layout = self.styled.layout().clone();
+        // Match `layout.len()` exactly for both truncated (`truncate()` / ellipsis) and
+        // clamped (`line_clamp(n)`) text so gpui-base's selection projection always succeeds.
+        let laid = layout.text();
+        let shown: SharedString = if laid.len() == layout.len() {
+            laid.into()
+        } else {
+            self.text.clone()
+        };
+        let run = gpui_kit::base::TextSelectionRun::new(shown, layout.clone(), bounds)
+            .with_document_order(*doc_order);
+        *last_run.borrow_mut() = Some(run.clone());
+        let projection = handle.update_runs(&[run], cx);
+        for range in projection.ranges().iter().flatten().cloned() {
+            paint_selection_quads(&layout, range, self.selection_color, window);
+        }
+        self.styled.paint(global_id, inspector_id, bounds, &mut (), &mut (), window, cx);
+    }
+}
+
+fn paint_selection_quads(layout: &TextLayout, range: std::ops::Range<usize>, color: Hsla, window: &mut Window) {
+    let (Some(start), Some(end)) = (layout.position_for_index(range.start), layout.position_for_index(range.end)) else {
+        return;
+    };
+    let line_h = layout.line_height();
+    let lb = layout.bounds();
+    let mut rects = Vec::new();
+    if (start.y - end.y).abs() < px(1.) {
+        let x0 = start.x.min(end.x);
+        let x1 = start.x.max(end.x);
+        if x1 > x0 {
+            rects.push(Bounds::new(point(x0, start.y), size(x1 - x0, line_h)));
+        }
+    } else {
+        let (top, bot) = if start.y < end.y { (start, end) } else { (end, start) };
+        if lb.right() > top.x {
+            rects.push(Bounds::new(top, size(lb.right() - top.x, line_h)));
+        }
+        let mid_top = top.y + line_h;
+        if bot.y > mid_top + px(0.5) {
+            rects.push(Bounds::new(point(lb.left(), mid_top), size(lb.size.width, bot.y - mid_top)));
+        }
+        if bot.x > lb.left() {
+            rects.push(Bounds::new(point(lb.left(), bot.y), size(bot.x - lb.left(), line_h)));
+        }
+    }
+    for rect in rects {
+        window.paint_quad(PaintQuad {
+            bounds: rect,
+            background: color.into(),
+            corner_radii: Corners::default(),
+            border_widths: Edges::default(),
+            border_color: transparent_black(),
+            border_style: BorderStyle::default(),
+        });
+    }
+}
+
+/// Selectable plain text with I-beam cursor, drag/double-click selection, Ctrl+C copy,
+/// and right-click Copy menu (copies active selection or full text).
+pub fn selectable_text(id: impl Into<ElementId>, text: impl Into<SharedString>, cx: &App) -> AnyElement {
+    let text: SharedString = text.into();
+    let copy_full = text.to_string();
+    div()
+        .cursor_text()
+        .child(SelectableLabel::new(id, text, cx))
+        .on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, window, cx| {
+            cx.stop_propagation();
+            let sel = gpui_kit::base::TextSelection::selected_text(window, cx).trim().to_string();
+            let mut items = Vec::new();
+            if !sel.is_empty() {
+                items.push(crate::ui::app::MenuItem::new("copy", "Copy selected", move |_, cx| {
+                    crate::ui::copy_to_clipboard(sel.clone(), cx)
+                }));
+            }
+            let full = copy_full.clone();
+            items.push(crate::ui::app::MenuItem::new("copy", "Copy text", move |_, cx| {
+                crate::ui::copy_to_clipboard(full.clone(), cx)
+            }));
+            crate::ui::app::open_menu(ev.position, items, window, cx);
+        })
+        .into_any_element()
+}
+
 /// Selectable text (drag to select, Ctrl+C) with clickable links, timestamps,
-/// hashtags and handles. Right-click copies the whole text.
+/// hashtags and handles. Right-click copies selection or whole text.
 pub fn rich_text(id: impl Into<ElementId>, text: String, cx: &App) -> AnyElement {
     rich_text_with(id, text, &[], cx)
 }
@@ -383,11 +711,19 @@ pub fn rich_text_with(id: impl Into<ElementId>, text: String, emojis: &[(String,
     let _ = p;
     div()
         .w_full()
+        .cursor_text()
         .child(view)
         .on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, window, cx| {
             cx.stop_propagation();
+            let sel = gpui_kit::base::TextSelection::selected_text(window, cx).trim().to_string();
             let t = copy_text.clone();
-            let mut items = vec![crate::ui::app::MenuItem::new("copy", "Copy all text", move |_, cx| crate::ui::copy_to_clipboard(t.clone(), cx))];
+            let mut items = Vec::new();
+            if !sel.is_empty() {
+                items.push(crate::ui::app::MenuItem::new("copy", "Copy selected", move |_, cx| {
+                    crate::ui::copy_to_clipboard(sel.clone(), cx)
+                }));
+            }
+            items.push(crate::ui::app::MenuItem::new("copy", "Copy all text", move |_, cx| crate::ui::copy_to_clipboard(t.clone(), cx)));
             for u in urls.iter().take(3) {
                 let u2 = u.clone();
                 let label = if u.chars().count() > 40 { format!("Copy link {}…", u.chars().take(40).collect::<String>()) } else { format!("Copy link {u}") };
@@ -409,8 +745,7 @@ const CLAMP_CHARS: usize = 400;
 /// The start of a long text (whole lines, then cut at a word), or None when it's short.
 pub(crate) fn clamp_text(text: &str, max_lines: usize, max_chars: usize) -> Option<String> {
     let lines: Vec<&str> = text.lines().collect();
-    let mut out = lines.iter().take(max_lines).copied().collect::<Vec<_>>().join("
-");
+    let mut out = lines.iter().take(max_lines).copied().collect::<Vec<_>>().join("\n");
     let mut cut = lines.len() > max_lines;
     if out.chars().count() > max_chars {
         let end = out.char_indices().nth(max_chars).map(|(i, _)| i).unwrap_or(out.len());
@@ -462,28 +797,37 @@ pub fn comment_body(id: impl Into<SharedString>, c: &crate::api::types::Comment,
             // at most 200px tall and 240px wide, aspect kept
             let h = (240.0 / ratio).min(200.0);
             let w = h * ratio;
-            // the id gives the image the per-element state gpui keeps the
-            // animation frame in; without one a GIF only ever shows its first frame
-            d.child(img(SharedUri::from(url)).id(SharedString::from(format!("{id}-img"))).w(px(w)).h(px(h)).rounded_lg().object_fit(ObjectFit::Contain))
+            d.child(crate::ui::image_cache::animated_image(SharedString::from(format!("{id}-img")), url, size(px(w), px(h)), px(2.)))
         })
         .into_any_element()
 }
 
 #[cfg(test)]
 mod clamp_tests {
-    use super::clamp_text;
+    use super::{clamp_text, glide_position};
     #[test]
     fn clamps() {
         assert_eq!(clamp_text("short", 5, 400), None);
-        assert_eq!(clamp_text("a
-b
-c", 2, 400).as_deref(), Some("a
-b…"));
+        assert_eq!(clamp_text("a\nb\nc", 2, 400).as_deref(), Some("a\nb…"));
         let long = "word ".repeat(200);
         let c = clamp_text(&long, 5, 400).unwrap();
         assert!(c.chars().count() <= 401 && c.ends_with("word…"));
         // multi-byte text is cut on a char boundary
         assert!(clamp_text(&"é".repeat(500), 5, 400).is_some());
+    }
+
+    #[test]
+    fn glides_ease_out_and_land_exactly() {
+        let first = glide_position(0.0, -300.0, 0.016);
+        assert!(first < -50.0 && first > -150.0, "a frame covers a good part of the way: {first}");
+        // a long stall never overshoots
+        assert_eq!(glide_position(0.0, -300.0, 10.0).max(-300.0), glide_position(0.0, -300.0, 10.0));
+        let mut y = 0.0;
+        for _ in 0..30 {
+            y = glide_position(y, -300.0, 0.016);
+        }
+        assert_eq!(y, -300.0, "settles on the target within half a second");
+        assert_eq!(glide_position(-299.8, -300.0, 0.016), -300.0);
     }
 }
 

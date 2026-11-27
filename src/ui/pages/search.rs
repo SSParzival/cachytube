@@ -12,7 +12,7 @@ pub struct SearchPage {
     items: Load<Vec<Item>>,
     continuation: Option<String>,
     loading_more: bool,
-    scroll: ScrollHandle,
+    scroll: PageScrollHandle,
     serial: u64,
 }
 
@@ -25,7 +25,7 @@ impl SearchPage {
             items: Load::Loading,
             continuation: None,
             loading_more: false,
-            scroll: ScrollHandle::new(),
+            scroll: PageScrollHandle::default(),
             serial: 0,
         };
         s.load(cx);
@@ -169,7 +169,7 @@ impl Render for SearchPage {
                 .gap_6()
                 .p_4()
                 .mb_4()
-                .rounded_xl()
+                .rounded_sm()
                 .bg(p.surface)
                 .child(self.filter_group("Upload date", &[("Last hour", 1), ("Today", 2), ("This week", 3), ("This month", 4), ("This year", 5)], f.date, |f, v| f.date = v, cx))
                 .child(self.filter_group("Type", &[("Video", 1), ("Channel", 2), ("Playlist", 3), ("Movie", 4)], f.kind, |f, v| f.kind = v, cx))
@@ -195,29 +195,13 @@ impl Render for SearchPage {
             Load::Error(e) => error_state(e, cx).into_any_element(),
             Load::Ready(items) => {
                 let mut col = div().flex().flex_col().gap_4();
-                let mut shorts = Vec::new();
                 for it in items {
                     match it {
                         Item::Video(v) if store::is_filtered(v, &s) => {}
-                        Item::Video(v) if v.is_short => shorts.push(v.clone()),
                         Item::Video(v) => col = col.child(video_row(v, thumb_w, cx)),
                         Item::Channel(c) => col = col.child(channel_row(c, cx)),
                         Item::Playlist(pl) => col = col.child(playlist_row(pl, cx)),
                     }
-                }
-                if !shorts.is_empty() && !s.hide_shorts {
-                    col = col.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            .py_4()
-                            .border_t_1()
-                            .border_b_1()
-                            .border_color(p.border)
-                            .child(div().flex().items_center().gap_2().child(icon("zap").text_color(p.accent)).child(section_title("Shorts", cx)))
-                            .child(div().flex().gap_4().overflow_hidden().children(shorts.iter().take(6).map(|v| shorts_card(v, px(190.), cx)))),
-                    );
                 }
                 if items.is_empty() {
                     col = col.child(empty_state("search-x", "No results found", "Try different keywords or remove filters", cx));

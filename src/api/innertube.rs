@@ -246,6 +246,50 @@ fn parse_video_renderer(r: &Value) -> Option<VideoItem> {
     })
 }
 
+/// Whether YouTube files the video under Music. Only the WEB player's metadata
+/// says (the streams come from clients that don't); asked in English so the
+/// category name doesn't depend on the language setting. Remembered per video.
+pub fn is_music(video_id: &str) -> Result<bool> {
+    static SEEN: std::sync::OnceLock<parking_lot::Mutex<std::collections::HashMap<String, bool>>> = std::sync::OnceLock::new();
+    let seen = SEEN.get_or_init(Default::default);
+    if let Some(m) = seen.lock().get(video_id) {
+        return Ok(*m);
+    }
+    let body = json!({
+        "videoId": video_id,
+        "context": { "client": { "clientName": "WEB", "clientVersion": WEB_VERSION, "hl": "en", "gl": "US" } },
+    });
+    let r = http::post_json(
+        &format!("{BASE}/player?prettyPrint=false"),
+        &body,
+        &[("X-YouTube-Client-Name", "1"), ("X-YouTube-Client-Version", WEB_VERSION), ("Origin", "https://www.youtube.com")],
+    )?;
+    let Some(music) = music_category(&r) else { anyhow::bail!("no category for {video_id}") };
+    let mut seen = seen.lock();
+    if seen.len() > 2000 {
+        seen.clear();
+    }
+    seen.insert(video_id.to_string(), music);
+    Ok(music)
+}
+
+/// Some(true) when a WEB player response files the video under Music; None without a category.
+fn music_category(player: &Value) -> Option<bool> {
+    player.pointer("/microformat/playerMicroformatRenderer/category").and_then(Value::as_str).map(|c| c == "Music")
+}
+
+/// Music by its looks, for when YouTube's category can't be fetched: auto-generated
+/// "Artist - Topic" channels, VEVO, and the usual music-video title tags.
+pub fn looks_like_music(title: &str, channel: &str) -> bool {
+    if channel.ends_with(" - Topic") || channel.contains("VEVO") {
+        return true;
+    }
+    let t = title.to_lowercase();
+    ["official music video", "official video", "official audio", "music video", "lyric video", "(lyrics)", "[lyrics]", "visualizer", "official mv", "(audio)", "[audio]"]
+        .iter()
+        .any(|tag| t.contains(tag))
+}
+
 pub fn default_thumb(id: &str) -> String {
     format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")
 }
@@ -567,48 +611,6 @@ pub fn search_continue(token: &str) -> Result<Page> {
 /// The Shorts player's own feed: a fresh, varied sequence each time.
 /// `token` is `None` for the first page, then the returned continuation.
 /// Items only carry ids; titles and channels come from `watch_next` when played.
-/// The Shorts feed. With the browser sign-in it is the account's own Shorts
-/// recommendations; otherwise it starts from `seed` (a Short from the local
-/// history) so YouTube follows on from what was watched, or from nothing.
-pub fn shorts_feed(token: Option<&str>, seed: Option<&str>) -> Result<(Vec<VideoItem>, Option<String>)> {
-    let personal = crate::api::web::connected();
-    let call = |ep: &str, body: Value| if personal { crate::api::web::web_call(ep, body) } else { call(ep, body) };
-    let mut ids: Vec<String> = Vec::new();
-    let seq = match token {
-        Some(t) => t.to_string(),
-        // a sequence that follows on from a Short: protobuf { 1: video id }
-        None if seed.is_some() && !personal => {
-            use base64::Engine;
-            let id = seed.unwrap_or_default();
-            let mut pb = vec![0x0a, id.len() as u8];
-            pb.extend(id.as_bytes());
-            base64::engine::general_purpose::URL_SAFE.encode(&pb)
-        }
-        None => {
-            let body = json!({ "params": "CA8%3D", "disablePlayerResponse": true, "inputType": "REEL_WATCH_INPUT_TYPE_SEEDLESS" });
-            let r = call("reel/reel_item_watch", body)?;
-            if let Some(id) = r.pointer("/replacementEndpoint/reelWatchEndpoint/videoId").and_then(Value::as_str) {
-                ids.push(id.to_string());
-            }
-            r.get("sequenceContinuation").and_then(Value::as_str).ok_or_else(|| anyhow!("no shorts sequence"))?.to_string()
-        }
-    };
-    let s = call("reel/reel_watch_sequence", json!({ "sequenceParams": seq }))?;
-    for e in s.get("entries").and_then(Value::as_array).into_iter().flatten() {
-        if let Some(id) = e.pointer("/command/reelWatchEndpoint/videoId").and_then(Value::as_str) {
-            if !ids.iter().any(|x| x == id) {
-                ids.push(id.to_string());
-            }
-        }
-    }
-    let cont = s.pointer("/continuationEndpoint/continuationCommand/token").and_then(Value::as_str).map(str::to_string);
-    let items = ids
-        .into_iter()
-        .map(|id| VideoItem { thumbnail: default_thumb(&id), id, is_short: true, ..Default::default() })
-        .collect();
-    Ok((items, cont))
-}
-
 pub fn suggestions(query: &str) -> Result<Vec<String>> {
     let (hl, gl) = region();
     let q = http::urlencode(query);
@@ -976,7 +978,6 @@ pub fn watch_next(video_id: &str, playlist_id: Option<&str>) -> Result<WatchInfo
     if let Some(sr) = results.pointer("/secondaryResults") {
         let page = collect_items(sr);
         w.related = page.items;
-        w.related_continuation = page.continuation;
     }
     // Comments token
     let mut sections = Vec::new();
@@ -1074,11 +1075,6 @@ pub fn watch_next(video_id: &str, playlist_id: Option<&str>) -> Result<WatchInfo
         });
     }
     Ok(w)
-}
-
-pub fn related_continue(token: &str) -> Result<Page> {
-    let r = call("next", json!({ "continuation": token }))?;
-    Ok(collect_items(&r))
 }
 
 /// Parses "0:00 Intro" style lines from a description.
@@ -1482,5 +1478,30 @@ mod heatmap_tests {
             let w = super::watch_next(id, None).unwrap();
             println!("{id}: heatmap={} chapters={}", w.heatmap.len(), w.chapters.len());
         }
+    }
+}
+
+#[cfg(test)]
+mod music_tests {
+    use super::{looks_like_music, music_category};
+    use serde_json::json;
+
+    #[test]
+    fn category_comes_from_the_player_microformat() {
+        let music = json!({ "microformat": { "playerMicroformatRenderer": { "category": "Music" } } });
+        let games = json!({ "microformat": { "playerMicroformatRenderer": { "category": "Gaming" } } });
+        assert_eq!(music_category(&music), Some(true));
+        assert_eq!(music_category(&games), Some(false));
+        assert_eq!(music_category(&json!({ "playabilityStatus": { "status": "UNPLAYABLE" } })), None);
+    }
+
+    #[test]
+    fn music_by_its_looks() {
+        assert!(looks_like_music("Song", "Artist - Topic"));
+        assert!(looks_like_music("Never Gonna Give You Up", "RickAstleyVEVO"));
+        assert!(looks_like_music("Artist - Song (Official Music Video)", "Artist"));
+        assert!(looks_like_music("Song [Lyrics]", "Some channel"));
+        assert!(!looks_like_music("Viendo Alvin y las Ardillas porque me odio", "M gaby Sketch"));
+        assert!(!looks_like_music("Topic of the day", "News"));
     }
 }

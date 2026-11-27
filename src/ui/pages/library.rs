@@ -14,7 +14,7 @@ enum HistTab {
 
 pub struct HistoryPage {
     filter: Entity<InputState>,
-    scroll: ScrollHandle,
+    scroll: PageScrollHandle,
     limit: usize,
     tab: HistTab,
     /// the signed-in account's YouTube watch history
@@ -34,7 +34,7 @@ impl HistoryPage {
         let signed_in = crate::api::auth::signed_in();
         let mut s = Self {
             filter,
-            scroll: ScrollHandle::new(),
+            scroll: PageScrollHandle::default(),
             limit: 100,
             tab: if signed_in { HistTab::Account } else { HistTab::Device },
             yt: None,
@@ -96,7 +96,19 @@ impl HistoryPage {
             }
             Some(Load::Ready(videos)) => {
                 let ql = q.to_lowercase();
-                videos.iter().filter(|v| ql.is_empty() || v.title.to_lowercase().contains(&ql) || v.channel_name.to_lowercase().contains(&ql)).cloned().collect()
+                videos
+                    .iter()
+                    .filter(|v| {
+                        if ql.is_empty() {
+                            return true;
+                        }
+                        let t = crate::api::services::original_title_cached(&v.id)
+                            .flatten()
+                            .unwrap_or_else(|| v.title.clone());
+                        t.to_lowercase().contains(&ql) || v.channel_name.to_lowercase().contains(&ql)
+                    })
+                    .cloned()
+                    .collect()
             }
         };
         if shown.is_empty() {
@@ -165,7 +177,7 @@ impl HistoryPage {
                     .gap_3()
                     .px_3()
                     .py_2()
-                    .rounded_lg()
+                    .rounded_sm()
                     .cursor_pointer()
                     .hover(|d| d.bg(p.hover))
                     .on_click(move |_, window, cx| navigate(Route::Search(a.clone()), window, cx))
@@ -294,14 +306,14 @@ impl Render for HistoryPage {
 }
 
 pub struct LibraryPage {
-    scroll: ScrollHandle,
+    scroll: PageScrollHandle,
     /// the signed-in account's YouTube playlists
     yt: Option<Load<Vec<crate::api::types::PlaylistItem>>>,
 }
 
 impl LibraryPage {
     pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut s = Self { scroll: ScrollHandle::new(), yt: None };
+        let mut s = Self { scroll: PageScrollHandle::default(), yt: None };
         if crate::api::auth::signed_in() {
             s.yt = Some(Load::Loading);
             cx.spawn(async move |this, cx| {
@@ -361,7 +373,7 @@ impl Render for LibraryPage {
                 .gap_2()
                 .w(w)
                 .h(w * (9. / 16.))
-                .rounded_xl()
+                .rounded_sm()
                 .border_2()
                 .border_dashed()
                 .border_color(p.border)

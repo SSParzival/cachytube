@@ -14,15 +14,14 @@ pub struct Settings {
     // Appearance
     pub theme: String,
     pub accent: u32,
-    pub start_page: String,
     pub grid_columns: u32,
+    /// columns on a channel's Videos tab (0 = auto)
+    pub channel_grid_columns: u32,
     // Region
     pub region: String,
     pub language: String,
     // Backend
     pub stream_backend: String,
-    /// Linux: "auto", "x11" or "wayland" (see display.rs)
-    pub display_server: String,
     pub ytdlp_path: String,
     pub proxy: String,
     // Player
@@ -30,7 +29,6 @@ pub struct Settings {
     pub codec_pref: String,
     pub default_speed: f64,
     pub remember_speed_per_channel: bool,
-    pub autoplay_next: bool,
     pub resume_playback: bool,
     pub volume: f64,
     pub hwdec: bool,
@@ -50,17 +48,15 @@ pub struct Settings {
     pub dearrow_thumbnails: bool,
     pub ryd: bool,
     // Distraction-free / content filtering
-    pub hide_shorts: bool,
     pub hide_live: bool,
     pub hide_upcoming: bool,
     pub hide_comments: bool,
-    pub hide_related: bool,
+    pub hide_chat: bool,
     pub hide_watched_in_feed: bool,
     pub hide_view_counts: bool,
     pub hide_description: bool,
     pub hide_channel_avatars: bool,
     pub hide_chapters: bool,
-    pub hide_explore: bool,
     pub blocked_keywords: Vec<String>,
     /// (channel_id, name)
     pub blocked_channels: Vec<(String, String)>,
@@ -71,7 +67,6 @@ pub struct Settings {
     pub check_updates: bool,
     // Subscriptions
     pub feed_source: String,
-    pub feed_include_shorts: bool,
     pub feed_include_live: bool,
     // Downloads / external
     pub download_dir: String,
@@ -110,16 +105,11 @@ pub struct Settings {
     pub background_play: bool,
     // Tweaks (from YouTube patch sets like Morphe/ReVanced)
     pub ambient_mode: bool,
-    pub shorts_in_player: bool,
-    pub shorts_autoadvance: bool,
     pub remember_quality: bool,
     pub exit_fullscreen_at_end: bool,
     /// "light" | "default" | "strong": gradient behind the player controls
     pub controls_shade: String,
     pub double_click_fullscreen: bool,
-    pub original_audio: bool,
-    /// play a muted preview when the pointer rests on a thumbnail
-    pub hover_preview: bool,
     /// show archived annotations (notes and links YouTube removed in 2019)
     pub annotations: bool,
     /// keep page scrollbars on screen instead of showing them on hover
@@ -139,22 +129,20 @@ impl Default for Settings {
         }
         Self {
             theme: "dark".into(),
-            accent: 0xff0033,
-            start_page: "home".into(),
-            grid_columns: 0,
+            accent: 0xD60270,
+            grid_columns: 6,
+            channel_grid_columns: 8,
             region: "US".into(),
             language: "en".into(),
             stream_backend: "auto".into(),
-            display_server: "auto".into(),
             ytdlp_path: String::new(),
             proxy: String::new(),
             default_quality: 1080,
-            codec_pref: "vp9".into(),
-            default_speed: 1.0,
-            remember_speed_per_channel: true,
-            autoplay_next: true,
+            codec_pref: "av1".into(),
+            default_speed: 1.5,
+            remember_speed_per_channel: false,
             resume_playback: true,
-            volume: 80.0,
+            volume: 65.0,
             hwdec: true,
             audio_only: false,
             captions_enabled: false,
@@ -166,39 +154,36 @@ impl Default for Settings {
             sb_actions: sb,
             sb_min_duration: 0.0,
             sb_notify: true,
-            annotations: true,
+            annotations: false,
             always_scrollbars: false,
             dearrow_titles: false,
             dearrow_thumbnails: false,
             ryd: true,
-            hide_shorts: false,
             hide_live: false,
             hide_upcoming: false,
             hide_comments: false,
-            hide_related: false,
-            hide_watched_in_feed: false,
+            hide_chat: true,
+            hide_watched_in_feed: true,
             hide_view_counts: false,
             hide_description: false,
             hide_channel_avatars: false,
             hide_chapters: false,
-            hide_explore: false,
             blocked_keywords: Vec::new(),
             blocked_channels: Vec::new(),
             history_enabled: true,
             search_history_enabled: true,
-            check_updates: true,
+            check_updates: false,
             feed_source: "full".into(),
-            feed_include_shorts: false,
             feed_include_live: true,
             download_dir: dirs::download_dir()
-                .map(|d| d.join("Stream Tube").to_string_lossy().into_owned())
+                .map(|d| d.join("Cachytube").to_string_lossy().into_owned())
                 .unwrap_or_default(),
             download_dir_chosen: false,
             download_format: "1080".into(),
             external_player: String::new(),
             ui_scale: 1.0,
             density: "default".into(),
-            thumb_radius: 12.0,
+            thumb_radius: 2.0,
             caption_size: 40,
             caption_background: true,
             caption_font: "sans".into(),
@@ -211,19 +196,15 @@ impl Default for Settings {
             show_storyboard: true,
             sb_user_id: String::new(),
             show_heatmap: true,
-            jump_ahead: true,
+            jump_ahead: false,
             enhanced_bitrate: false,
             ipv4_only: true,
             background_play: true,
-            ambient_mode: true,
-            shorts_in_player: false,
-            shorts_autoadvance: false,
+            ambient_mode: false,
             remember_quality: false,
             exit_fullscreen_at_end: true,
             controls_shade: "default".into(),
             double_click_fullscreen: true,
-            original_audio: true,
-            hover_preview: true,
         }
     }
 }
@@ -359,7 +340,7 @@ pub fn data_dir() -> PathBuf {
             return d;
         }
         let base = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
-        let d = base.join("StreamTube");
+        let d = base.join("Cachytube");
         // carry over data from the app's previous name
         let old = base.join("Ferrotube");
         if !d.exists() && old.exists() {
@@ -393,7 +374,8 @@ const TABLES: &str = "CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value
      CREATE TABLE IF NOT EXISTS search_history (query TEXT PRIMARY KEY, at INTEGER NOT NULL);
      CREATE TABLE IF NOT EXISTS feed_cache (channel_id TEXT PRIMARY KEY, json TEXT NOT NULL, fetched_at INTEGER NOT NULL);
      CREATE TABLE IF NOT EXISTS channel_speed (channel_id TEXT PRIMARY KEY, speed REAL NOT NULL);
-     CREATE TABLE IF NOT EXISTS saved_playlists (playlist_id TEXT PRIMARY KEY, json TEXT NOT NULL, added_at INTEGER NOT NULL);";
+     CREATE TABLE IF NOT EXISTS saved_playlists (playlist_id TEXT PRIMARY KEY, json TEXT NOT NULL, added_at INTEGER NOT NULL);
+     CREATE TABLE IF NOT EXISTS original_titles (video_id TEXT PRIMARY KEY, title TEXT NOT NULL, fetched_at INTEGER NOT NULL);";
 
 /// Opens the database and checks it. A damaged one (its pages no longer agree
 /// with each other, so lookups can return another row's data) is rebuilt from
@@ -486,7 +468,9 @@ fn db() -> &'static Mutex<Connection> {
     static DB: OnceLock<Mutex<Connection>> = OnceLock::new();
     DB.get_or_init(|| {
         let conn = open_checked(&data_dir().join("streamtube.db"));
-        conn.execute_batch(&format!("PRAGMA journal_mode=WAL; {TABLES}"))
+        // WAL is crash-safe with synchronous=NORMAL, which skips an fsync on every
+        // 5-second playback progress save
+        conn.execute_batch(&format!("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; {TABLES}"))
         .expect("init db");
         // built-in playlists
         let n: i64 = conn
@@ -541,24 +525,42 @@ pub struct Subscription {
     pub avatar: Option<String>,
 }
 
-pub fn subscriptions() -> Vec<Subscription> {
-    let conn = db().lock();
-    let mut st = conn
-        .prepare("SELECT channel_id, name, avatar FROM subscriptions ORDER BY name COLLATE NOCASE")
-        .unwrap();
-    st.query_map([], |r| Ok(Subscription { channel_id: r.get(0)?, name: r.get(1)?, avatar: r.get(2)? }))
-        .unwrap()
-        .filter_map(Result::ok)
-        .collect()
+/// The sidebar and the feed page read these on every frame (also while the window is
+/// resized), so they come from memory; any change drops the copy.
+static SUBS: RwLock<Option<Arc<Vec<Subscription>>>> = RwLock::new(None);
+static PROFILES: RwLock<Option<Arc<Vec<Profile>>>> = RwLock::new(None);
+
+fn cached<T>(slot: &RwLock<Option<Arc<T>>>, load: impl FnOnce() -> T) -> Arc<T> {
+    if let Some(v) = slot.read().clone() {
+        return v;
+    }
+    let v = Arc::new(load());
+    *slot.write() = Some(v.clone());
+    v
 }
 
+fn lists_changed() {
+    *SUBS.write() = None;
+    *PROFILES.write() = None;
+}
+
+pub fn subscriptions() -> Arc<Vec<Subscription>> {
+    cached(&SUBS, || {
+        let conn = db().lock();
+        let mut st = conn
+            .prepare("SELECT channel_id, name, avatar FROM subscriptions ORDER BY name COLLATE NOCASE")
+            .unwrap();
+        st.query_map([], |r| Ok(Subscription { channel_id: r.get(0)?, name: r.get(1)?, avatar: r.get(2)? }))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect()
+    })
+}
+
+/// From the in-memory list: cards and pages ask on every frame, and the database
+/// lock may be held by feed workers.
 pub fn is_subscribed(channel_id: &str) -> bool {
-    db().lock()
-        .query_row("SELECT 1 FROM subscriptions WHERE channel_id=?1", [channel_id], |_| Ok(()))
-        .optional()
-        .ok()
-        .flatten()
-        .is_some()
+    subscriptions().iter().any(|s| s.channel_id == channel_id)
 }
 
 pub fn subscribe(channel_id: &str, name: &str, avatar: Option<&str>) {
@@ -567,6 +569,7 @@ pub fn subscribe(channel_id: &str, name: &str, avatar: Option<&str>) {
          ON CONFLICT(channel_id) DO UPDATE SET name=excluded.name, avatar=COALESCE(excluded.avatar, avatar)",
         params![channel_id, name, avatar, crate::api::json::now()],
     );
+    lists_changed();
 }
 
 pub fn unsubscribe(channel_id: &str) {
@@ -574,6 +577,8 @@ pub fn unsubscribe(channel_id: &str) {
     let _ = conn.execute("DELETE FROM subscriptions WHERE channel_id=?1", [channel_id]);
     let _ = conn.execute("DELETE FROM profile_channels WHERE channel_id=?1", [channel_id]);
     let _ = conn.execute("DELETE FROM feed_cache WHERE channel_id=?1", [channel_id]);
+    drop(conn);
+    lists_changed();
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -584,31 +589,38 @@ pub struct Profile {
     pub channels: Vec<String>,
 }
 
-pub fn profiles() -> Vec<Profile> {
-    let conn = db().lock();
-    let mut st = conn.prepare("SELECT id, name, color FROM profiles ORDER BY id").unwrap();
-    let mut ps: Vec<Profile> = st
-        .query_map([], |r| Ok(Profile { id: r.get(0)?, name: r.get(1)?, color: r.get::<_, i64>(2)? as u32, channels: vec![] }))
-        .unwrap()
-        .filter_map(Result::ok)
-        .collect();
-    for p in ps.iter_mut() {
-        let mut st = conn.prepare("SELECT channel_id FROM profile_channels WHERE profile_id=?1").unwrap();
-        p.channels = st.query_map([p.id], |r| r.get(0)).unwrap().filter_map(Result::ok).collect();
-    }
-    ps
+pub fn profiles() -> Arc<Vec<Profile>> {
+    cached(&PROFILES, || {
+        let conn = db().lock();
+        let mut st = conn.prepare("SELECT id, name, color FROM profiles ORDER BY id").unwrap();
+        let mut ps: Vec<Profile> = st
+            .query_map([], |r| Ok(Profile { id: r.get(0)?, name: r.get(1)?, color: r.get::<_, i64>(2)? as u32, channels: vec![] }))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        for p in ps.iter_mut() {
+            let mut st = conn.prepare("SELECT channel_id FROM profile_channels WHERE profile_id=?1").unwrap();
+            p.channels = st.query_map([p.id], |r| r.get(0)).unwrap().filter_map(Result::ok).collect();
+        }
+        ps
+    })
 }
 
 pub fn create_profile(name: &str, color: u32) -> i64 {
     let conn = db().lock();
     let _ = conn.execute("INSERT INTO profiles(name, color) VALUES (?1, ?2)", params![name, color as i64]);
-    conn.last_insert_rowid()
+    let id = conn.last_insert_rowid();
+    drop(conn);
+    lists_changed();
+    id
 }
 
 pub fn delete_profile(id: i64) {
     let conn = db().lock();
     let _ = conn.execute("DELETE FROM profiles WHERE id=?1", [id]);
     let _ = conn.execute("DELETE FROM profile_channels WHERE profile_id=?1", [id]);
+    drop(conn);
+    lists_changed();
 }
 
 pub fn set_profile_channel(profile_id: i64, channel_id: &str, member: bool) {
@@ -618,6 +630,8 @@ pub fn set_profile_channel(profile_id: i64, channel_id: &str, member: bool) {
     } else {
         conn.execute("DELETE FROM profile_channels WHERE profile_id=?1 AND channel_id=?2", params![profile_id, channel_id])
     };
+    drop(conn);
+    lists_changed();
 }
 
 // ───────────────────────── feed cache ─────────────────────────
@@ -677,6 +691,35 @@ pub fn history_progress(video_id: &str, progress: f64, duration: f64) {
     );
 }
 
+/// Like `history_progress`, on a background thread: the player saves progress every
+/// few seconds, and a slow disk must not stall the UI thread (it draws the video).
+/// Writes keep their order; with `wait`, this returns once the write (and every one
+/// queued before it) is done.
+pub fn history_progress_queued(video_id: &str, progress: f64, duration: f64, wait: bool) {
+    type Job = (String, f64, f64, Option<std::sync::mpsc::Sender<()>>);
+    static WORKER: std::sync::OnceLock<Mutex<std::sync::mpsc::Sender<Job>>> = std::sync::OnceLock::new();
+    let tx = WORKER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        let _ = std::thread::Builder::new().name("history-progress".into()).spawn(move || {
+            for (id, p, d, done) in rx {
+                history_progress(&id, p, d);
+                if let Some(done) = done {
+                    let _ = done.send(());
+                }
+            }
+        });
+        Mutex::new(tx)
+    });
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    if tx.lock().send((video_id.to_string(), progress, duration, wait.then_some(done_tx))).is_err() {
+        history_progress(video_id, progress, duration);
+        return;
+    }
+    if wait {
+        let _ = done_rx.recv_timeout(std::time::Duration::from_secs(5));
+    }
+}
+
 pub fn history_list(query: &str, limit: usize) -> Vec<HistoryEntry> {
     let conn = db().lock();
     let mut st = conn
@@ -697,6 +740,17 @@ pub fn history_list(query: &str, limit: usize) -> Vec<HistoryEntry> {
     .collect()
 }
 
+/// Returns true only when a video was watched to completion (>= 98% watched, or
+/// >= 95% with at most 15 seconds remaining). Partially watched videos and
+/// entries without a known positive duration return false so they stay in feeds.
+pub fn is_fully_watched_progress(progress: f64, duration: f64) -> bool {
+    if !progress.is_finite() || !duration.is_finite() || duration <= 0.0 || progress <= 0.0 {
+        return false;
+    }
+    let frac = progress / duration;
+    frac >= 0.98 || (frac >= 0.95 && (duration - progress) <= 15.0)
+}
+
 /// video_id -> (progress, duration)
 pub fn progress_map() -> HashMap<String, (f64, f64)> {
     let conn = db().lock();
@@ -705,6 +759,61 @@ pub fn progress_map() -> HashMap<String, (f64, f64)> {
         .unwrap()
         .filter_map(Result::ok)
         .collect()
+}
+
+/// Single-video progress lookup via primary key index (avoids scanning the whole history table).
+pub fn history_progress_for(video_id: &str) -> Option<(f64, f64)> {
+    let conn = db().lock();
+    conn.query_row(
+        "SELECT progress, duration FROM history WHERE video_id=?1",
+        [video_id],
+        |r| Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?)),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+const ORIGINAL_TITLE_TTL_SECS: i64 = 7 * 24 * 3600;
+const ORIGINAL_TITLES_MAX_ROWS: i64 = 5000;
+
+/// Returns a cached original (untranslated) video title if fresh.
+pub fn original_title_get(video_id: &str) -> Option<String> {
+    let conn = db().lock();
+    let min_ts = crate::api::json::now() - ORIGINAL_TITLE_TTL_SECS;
+    conn.query_row(
+        "SELECT title FROM original_titles WHERE video_id=?1 AND fetched_at>=?2",
+        params![video_id, min_ts],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+/// Persists an original (untranslated) video title and keeps the cache bounded.
+pub fn original_title_put(video_id: &str, title: &str) {
+    if video_id.is_empty() || title.trim().is_empty() {
+        return;
+    }
+    let conn = db().lock();
+    let ts = crate::api::json::now();
+    let _ = conn.execute(
+        "INSERT INTO original_titles(video_id, title, fetched_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(video_id) DO UPDATE SET title=excluded.title, fetched_at=excluded.fetched_at",
+        params![video_id, title, ts],
+    );
+    // Periodically prune oldest rows every 64 writes to keep DB size bounded without burst stalls.
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    if (WRITES.fetch_add(1, Ordering::Relaxed) & 0x3f) == 0 {
+        let _ = conn.execute(
+            "DELETE FROM original_titles WHERE video_id IN (
+                SELECT video_id FROM original_titles ORDER BY fetched_at DESC LIMIT -1 OFFSET ?1
+            )",
+            [ORIGINAL_TITLES_MAX_ROWS],
+        );
+    }
 }
 
 /// Merges an entry from the account's YouTube history: adds it when missing and keeps
@@ -734,6 +843,10 @@ pub fn history_merge_remote(v: &VideoItem, progress: f64, duration: f64, watched
 
 pub fn history_remove(video_id: &str) {
     let _ = db().lock().execute("DELETE FROM history WHERE video_id=?1", [video_id]);
+}
+
+pub fn history_count() -> usize {
+    db().lock().query_row("SELECT COUNT(*) FROM history", [], |r| r.get::<_, i64>(0)).map_or(0, |n| n as usize)
 }
 
 pub fn history_clear() {
@@ -932,11 +1045,13 @@ pub fn is_playlist_saved(id: &str) -> bool {
 // ───────────────────────── per-channel speed ─────────────────────────
 
 pub fn channel_speed(channel_id: &str) -> Option<f64> {
-    db().lock()
-        .query_row("SELECT speed FROM channel_speed WHERE channel_id=?1", [channel_id], |r| r.get(0))
-        .optional()
-        .ok()
-        .flatten()
+    memo(&SPEEDS, channel_id, || {
+        db().lock()
+            .query_row("SELECT speed FROM channel_speed WHERE channel_id=?1", [channel_id], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()
+    })
 }
 
 pub fn set_channel_speed(channel_id: &str, speed: f64) {
@@ -944,6 +1059,7 @@ pub fn set_channel_speed(channel_id: &str, speed: f64) {
         "INSERT INTO channel_speed VALUES (?1, ?2) ON CONFLICT(channel_id) DO UPDATE SET speed=excluded.speed",
         params![channel_id, speed],
     );
+    memo_set(&SPEEDS, channel_id, Some(speed));
 }
 
 pub fn speed_reset_available(channel_id: &str) -> bool {
@@ -952,13 +1068,14 @@ pub fn speed_reset_available(channel_id: &str) -> bool {
 
 pub fn clear_channel_speed(channel_id: &str) {
     let _ = db().lock().execute("DELETE FROM channel_speed WHERE channel_id=?1", [channel_id]);
+    memo_set(&SPEEDS, channel_id, None);
 }
 
 // ───────────────────────── content filter ─────────────────────────
 
 /// Returns true if the video should be hidden according to filtering settings.
 pub fn is_filtered(v: &VideoItem, s: &Settings) -> bool {
-    if s.hide_shorts && v.is_short {
+    if v.is_short {
         return true;
     }
     if s.hide_live && v.is_live {
@@ -981,13 +1098,32 @@ pub fn is_filtered(v: &VideoItem, s: &Settings) -> bool {
     false
 }
 
+/// Per-video values read while drawing (like state, channel speed), remembered
+/// after the first database read.
+static RATINGS: RwLock<Option<HashMap<String, i8>>> = RwLock::new(None);
+static SPEEDS: RwLock<Option<HashMap<String, Option<f64>>>> = RwLock::new(None);
+
+fn memo<V: Copy>(slot: &RwLock<Option<HashMap<String, V>>>, key: &str, load: impl FnOnce() -> V) -> V {
+    if let Some(v) = slot.read().as_ref().and_then(|m| m.get(key).copied()) {
+        return v;
+    }
+    let v = load();
+    slot.write().get_or_insert_with(HashMap::new).insert(key.to_string(), v);
+    v
+}
+
+fn memo_set<V>(slot: &RwLock<Option<HashMap<String, V>>>, key: &str, v: V) {
+    slot.write().get_or_insert_with(HashMap::new).insert(key.to_string(), v);
+}
+
 /// Local like state of a video: 1 liked, -1 disliked, 0 none.
 pub fn rating(video_id: &str) -> i8 {
-    kv_get(&format!("rating:{video_id}")).and_then(|s| s.parse().ok()).unwrap_or(0)
+    memo(&RATINGS, video_id, || kv_get(&format!("rating:{video_id}")).and_then(|s| s.parse().ok()).unwrap_or(0))
 }
 
 pub fn set_rating(video_id: &str, r: i8) {
     kv_set(&format!("rating:{video_id}"), &r.to_string());
+    memo_set(&RATINGS, video_id, r);
 }
 
 #[cfg(test)]
@@ -997,7 +1133,7 @@ mod settings_tests {
     #[test]
     fn a_bad_field_keeps_the_others() {
         let raw = serde_json::json!({
-            "hide_shorts": true,
+            "hide_comments": true,
             "blocked_keywords": ["spoiler"],
             "sb_actions": { "sponsor": "ask" },
             // wrong type, e.g. from another version
@@ -1005,7 +1141,7 @@ mod settings_tests {
             "not_a_setting": 1
         });
         let s = settings_from_value(raw);
-        assert!(s.hide_shorts);
+        assert!(s.hide_comments);
         assert_eq!(s.blocked_keywords, vec!["spoiler".to_string()]);
         assert_eq!(s.sb_actions.get("sponsor").map(String::as_str), Some("ask"));
         assert_eq!(s.default_quality, Settings::default().default_quality);
@@ -1042,5 +1178,80 @@ mod settings_tests {
         assert!(damaged, "the damaged file is kept");
         drop(c);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_users_config_is_the_default() {
+        let s = Settings::default();
+        assert_eq!(s.default_speed, 1.5);
+        assert!(!s.remember_speed_per_channel, "every video starts at 1.5x");
+        assert_eq!(s.volume, 65.0);
+        assert_eq!(s.default_quality, 1080);
+        assert_eq!((s.grid_columns, s.channel_grid_columns), (6, 8));
+        assert!(s.hide_chat && !s.annotations && !s.hide_comments);
+        assert!(!s.jump_ahead, "no AI jump-ahead button");
+    }
+
+    #[test]
+    fn shorts_never_reach_a_feed() {
+        let s = Settings::default();
+        let short = VideoItem { id: "a".into(), is_short: true, ..Default::default() };
+        let video = VideoItem { id: "b".into(), ..Default::default() };
+        assert!(is_filtered(&short, &s));
+        assert!(!is_filtered(&video, &s));
+    }
+
+    #[test]
+    fn only_videos_watched_to_the_end_count_as_completed() {
+        use super::is_fully_watched_progress as done;
+        assert!(done(600.0, 600.0));
+        assert!(done(588.0, 600.0), "98%");
+        assert!(done(586.0, 600.0), "95% with under 15s left (end screen)");
+        assert!(!done(570.0, 600.0), "95% but 30s left");
+        assert!(!done(300.0, 600.0), "half watched stays in the feed");
+        assert!(!done(3500.0, 3600.0) && done(3530.0, 3600.0), "long video: 98%");
+        assert!(!done(0.0, 600.0) && !done(600.0, 0.0) && !done(10.0, -1.0));
+        assert!(!done(f64::NAN, 600.0) && !done(600.0, f64::INFINITY));
+    }
+
+    #[test]
+    fn original_titles_and_single_row_progress_lookup() {
+        super::init();
+        let vid = "storeUnitVid01";
+        assert_eq!(super::original_title_get(vid), None);
+        super::original_title_put(vid, "   ");
+        assert_eq!(super::original_title_get(vid), None);
+        super::original_title_put(vid, "El título original");
+        assert_eq!(super::original_title_get(vid).as_deref(), Some("El título original"));
+        super::original_title_put(vid, "El título actualizado");
+        assert_eq!(super::original_title_get(vid).as_deref(), Some("El título actualizado"));
+
+        let v = crate::api::types::VideoItem {
+            id: vid.into(),
+            title: "El título actualizado".into(),
+            ..Default::default()
+        };
+        super::history_add(&v);
+        super::history_progress(vid, 125.5, 600.0);
+        let got = super::history_progress_for(vid);
+        assert_eq!(got, Some((125.5, 600.0)));
+        assert_eq!(super::history_progress_for("nonexistent_video_id"), None);
+    }
+}
+
+#[cfg(test)]
+mod progress_queue_tests {
+    use super::*;
+
+    #[test]
+    fn queued_progress_writes_land_in_order() {
+        let v = crate::api::types::VideoItem { id: "queued-progress".into(), ..Default::default() };
+        history_add(&v);
+        for i in 1..=50 {
+            history_progress_queued(&v.id, i as f64, 100.0, false);
+        }
+        history_progress_queued(&v.id, 77.0, 100.0, true);
+        let got = history_list("", 500).into_iter().find(|h| h.video.id == v.id).map(|h| h.progress);
+        assert_eq!(got, Some(77.0));
     }
 }

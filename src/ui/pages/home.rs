@@ -65,17 +65,16 @@ fn save_home(items: &[Item]) {
 static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub struct HomePage {
-    chip: usize,
     items: Load<Vec<Item>>,
     continuation: Option<String>,
     loading_more: bool,
-    scroll: ScrollHandle,
+    scroll: PageScrollHandle,
     serial: u64,
 }
 
 impl HomePage {
-    pub fn new(chip: usize, _window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut s = Self { chip, items: Load::Loading, continuation: None, loading_more: false, scroll: ScrollHandle::new(), serial: 0 };
+    pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut s = Self { items: Load::Loading, continuation: None, loading_more: false, scroll: PageScrollHandle::default(), serial: 0 };
         s.load(cx);
         s
     }
@@ -85,10 +84,9 @@ impl HomePage {
         self.continuation = None;
         self.serial += 1;
         let serial = self.serial;
-        let chip = self.chip;
         // at startup, show the last feed right away instead of a spinner
         let mut from_cache = false;
-        if chip == 0 && !STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        if !STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
             if let Some(items) = cached_home() {
                 self.items = Load::Ready(items);
                 from_cache = true;
@@ -96,7 +94,7 @@ impl HomePage {
         }
         cx.spawn(async move |this, cx| {
             let res = blocking(move || -> anyhow::Result<(Vec<Item>, Option<String>)> {
-                if chip == 0 && crate::api::web::connected() {
+                if crate::api::web::connected() {
                     // the account's home feed exactly as youtube.com builds it
                     for _ in 0..2 {
                         match crate::api::web::home() {
@@ -105,7 +103,7 @@ impl HomePage {
                         }
                     }
                 }
-                if chip == 0 && crate::api::auth::signed_in() {
+                if crate::api::auth::signed_in() {
                     // YouTube's own recommendations for the account (a failed request is
                     // retried once before falling back, so the feed stays personal)
                     let home = crate::api::auth::home().ok().filter(|p| !p.items.is_empty()).or_else(|| {
@@ -120,7 +118,7 @@ impl HomePage {
                         }
                     }
                 }
-                if chip == 0 && crate::recommend::available() {
+                if crate::recommend::available() {
                     // no account: videos related to what was watched and searched here,
                     // with new uploads from local subscriptions mixed in
                     let mut picks = crate::recommend::for_you();
@@ -140,52 +138,47 @@ impl HomePage {
                         return Ok((freshen(picks), None));
                     }
                 }
-                if chip == 0 {
-                    let subs = store::subscriptions();
-                    if !subs.is_empty() {
-                        let (mut feed, oldest) = crate::feed::cached_feed(None);
-                        let stale = oldest.map(|o| crate::api::json::now() - o > 3600).unwrap_or(true);
-                        if feed.is_empty() || stale {
-                            feed = crate::feed::refresh(None, |_, _| {}).0;
-                        }
-                        // only the subscriptions: popular videos from unrelated channels mixed
-                        // in here read as random videos in the feed
-                        let items: Vec<Item> = feed.into_iter().take(80).map(Item::Video).collect();
-                        return Ok((freshen(items), None));
+                let subs = store::subscriptions();
+                if !subs.is_empty() {
+                    let (mut feed, oldest) = crate::feed::cached_feed(None);
+                    let stale = oldest.map(|o| crate::api::json::now() - o > 3600).unwrap_or(true);
+                    if feed.is_empty() || stale {
+                        feed = crate::feed::refresh(None, |_, _| {}).0;
                     }
-                    // no subscriptions: popular from several categories, interleaved
-                    let lists: Vec<Vec<Item>> = std::thread::scope(|s| {
-                        let hs: Vec<_> = EXPLORE
-                            .iter()
-                            .take(4)
-                            .map(|(_, id)| s.spawn(move || innertube::explore(id).map(|p| p.items).unwrap_or_default()))
-                            .collect();
-                        hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
-                    });
-                    let mut out = Vec::new();
-                    let mut iters: Vec<_> = lists.into_iter().map(|l| l.into_iter().filter(|i| matches!(i, Item::Video(_)))).collect();
-                    let mut seen = std::collections::HashSet::new();
-                    loop {
-                        let mut any = false;
-                        for it in iters.iter_mut() {
-                            if let Some(x) = it.next() {
-                                any = true;
-                                if let Item::Video(v) = &x {
-                                    if seen.insert(v.id.clone()) {
-                                        out.push(x);
-                                    }
+                    // only the subscriptions: popular videos from unrelated channels mixed
+                    // in here read as random videos in the feed
+                    let items: Vec<Item> = feed.into_iter().take(80).map(Item::Video).collect();
+                    return Ok((freshen(items), None));
+                }
+                // no subscriptions: popular from several categories, interleaved
+                let lists: Vec<Vec<Item>> = std::thread::scope(|s| {
+                    let hs: Vec<_> = EXPLORE
+                        .iter()
+                        .take(4)
+                        .map(|(_, id)| s.spawn(move || innertube::explore(id).map(|p| p.items).unwrap_or_default()))
+                        .collect();
+                    hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+                });
+                let mut out = Vec::new();
+                let mut iters: Vec<_> = lists.into_iter().map(|l| l.into_iter().filter(|i| matches!(i, Item::Video(_)))).collect();
+                let mut seen = std::collections::HashSet::new();
+                loop {
+                    let mut any = false;
+                    for it in iters.iter_mut() {
+                        if let Some(x) = it.next() {
+                            any = true;
+                            if let Item::Video(v) = &x {
+                                if seen.insert(v.id.clone()) {
+                                    out.push(x);
                                 }
                             }
                         }
-                        if !any {
-                            break;
-                        }
                     }
-                    Ok((freshen(out), None))
-                } else {
-                    let p = innertube::explore(EXPLORE[chip - 1].1)?;
-                    Ok((p.items, p.continuation))
+                    if !any {
+                        break;
+                    }
                 }
+                Ok((freshen(out), None))
             })
             .await;
             let _ = this.update(cx, |this, cx| {
@@ -195,7 +188,7 @@ impl HomePage {
                 crate::perf::mark("home feed fetched");
                 match res {
                     Ok((items, cont)) => {
-                        if chip == 0 && !items.is_empty() {
+                        if !items.is_empty() {
                             save_home(&items);
                         }
                         // the cached feed stays if the user is already scrolling through it
@@ -256,40 +249,11 @@ impl HomePage {
 
 impl Render for HomePage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = pal(cx);
         let s = store::settings_snapshot();
         let has_more = self.continuation.is_some();
         maybe_load_more(&self.scroll, &mut self.loading_more, has_more, cx, |this, cx| this.load_more(cx));
         let width = content_width(cx);
         let (_, card_w) = grid_columns(width, 300.0);
-        let mut chips = div().flex().gap_3().py_3().px_6().bg(p.bg).child(
-            chip(
-                "chip-all",
-                if crate::api::auth::signed_in() || crate::api::web::connected() || !store::subscriptions().is_empty() {
-                    "All"
-                } else if crate::recommend::available() {
-                    "For you"
-                } else {
-                    "Popular"
-                },
-                self.chip == 0,
-                cx,
-            )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.chip = 0;
-                    this.load(cx);
-                })),
-        );
-        if !s.hide_explore {
-            for (i, (name, _)) in EXPLORE.iter().enumerate() {
-                chips = chips.child(chip(SharedString::from(format!("chip-{i}")), *name, self.chip == i + 1, cx).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.chip = i + 1;
-                        this.load(cx);
-                    },
-                )));
-            }
-        }
         let body: AnyElement = match &self.items {
             Load::Loading => spinner(cx).into_any_element(),
             Load::Error(e) => error_state(e, cx).into_any_element(),
@@ -297,7 +261,7 @@ impl Render for HomePage {
                 let items: Vec<Item> = items
                     .iter()
                     .filter(|i| match i {
-                        Item::Video(v) => !store::is_filtered(v, &s) && !(s.hide_watched_in_feed && is_watched(&v.id, cx)),
+                        Item::Video(v) => !store::is_filtered(v, &s) && !(s.hide_watched_in_feed && is_fully_watched(&v.id, cx)),
                         _ => true,
                     })
                     .cloned()
@@ -305,23 +269,12 @@ impl Render for HomePage {
                 if items.is_empty() {
                     empty_state("tv", "Nothing here yet", "", cx).into_any_element()
                 } else {
-                    let (videos, shorts): (Vec<Item>, Vec<Item>) =
-                        items.into_iter().partition(|i| !matches!(i, Item::Video(v) if v.is_short));
+                    let videos = items;
                     let mut col = div().flex().flex_col().gap_8();
                     let cards: Vec<AnyElement> = videos.iter().map(|i| grid_item(i, card_w, true, cx)).collect();
                     let split = cards.len().min(12);
                     let mut cards = cards.into_iter();
                     col = col.child(grid(cards.by_ref().take(split).collect(), width));
-                    if !shorts.is_empty() && !s.hide_shorts {
-                        col = col.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_4()
-                                .child(div().flex().items_center().gap_2().child(icon("zap").text_color(p.accent)).child(section_title("Shorts", cx)))
-                                .child(div().flex().gap_4().overflow_hidden().children(shorts.iter().take(8).filter_map(|i| i.as_video()).map(|v| shorts_card(v, px(200.), cx)))),
-                        );
-                    }
                     col = col.child(grid(cards.collect(), width));
                     if self.loading_more {
                         col = col.child(spinner(cx));
@@ -334,7 +287,6 @@ impl Render for HomePage {
             .size_full()
             .flex()
             .flex_col()
-            .child(chips.overflow_hidden())
             .child(page_scroll("home-scroll", &self.scroll).child(div().px_6().pt_2().pb_24().child(body)))
     }
 }

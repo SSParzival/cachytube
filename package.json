@@ -1,0 +1,12 @@
+{
+  "name": "cachytube",
+  "version": "0.8.0",
+  "private": true,
+  "description": "YouTube client for CachyOS (Rust + GPUI + libmpv)",
+  "scripts": {
+    "test": "cargo test --quiet",
+    "build": "cargo build --release",
+    "install-app": "sh packaging/linux/install.sh",
+    "start": "env MALLOC_ARENA_MAX=2 FONTCONFIG_FILE=$HOME/.local/share/Cachytube/fonts.conf target/release/cachytube"
+  }
+}

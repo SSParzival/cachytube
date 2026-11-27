@@ -7,11 +7,14 @@ use std::time::Duration;
 pub const BROWSER_UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
 
-fn agent() -> &'static ureq::Agent {
+pub fn shared_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
         let mut b = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(30)))
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_recv_response(Some(Duration::from_secs(20)))
+            .max_idle_connections(32)
+            .max_idle_connections_per_host(12)
             .http_status_as_error(false)
             .ip_family(crate::store::ip_family())
             .user_agent(BROWSER_UA);
@@ -22,6 +25,10 @@ fn agent() -> &'static ureq::Agent {
         }
         b.build().into()
     })
+}
+
+fn agent() -> &'static ureq::Agent {
+    shared_agent()
 }
 
 pub fn get_bytes(url: &str, headers: &[(&str, &str)]) -> Result<Vec<u8>> {

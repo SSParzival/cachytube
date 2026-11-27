@@ -1,6 +1,6 @@
 //! Import/export of subscriptions, history and playlists.
 //! Supports YouTube Takeout (CSV + watch-history.json), NewPipe JSON, FreeTube .db (NDJSON), OPML,
-//! and Stream Tube's own full backup JSON.
+//! and Cachytube's own full backup JSON.
 use crate::api::types::VideoItem;
 use crate::store;
 use anyhow::{Result, anyhow};
@@ -118,7 +118,7 @@ fn split_csv(line: &str) -> Vec<String> {
 }
 
 fn import_json_value(v: &Value, rep: &mut ImportReport) -> Result<()> {
-    // Stream Tube backup (also from when the app was called Ferrotube)
+    // Cachytube backup (also from when the app was called Ferrotube)
     if v.get("streamtube").is_some() || v.get("ferrotube").is_some() {
         for s in v["subscriptions"].as_array().into_iter().flatten() {
             if let (Some(id), Some(name)) = (s["channel_id"].as_str(), s["name"].as_str()) {
@@ -285,7 +285,7 @@ pub fn export_backup(path: &Path) -> Result<()> {
         .map(|p| json!({ "name": p.name, "videos": store::playlist_items(p.id) }))
         .collect();
     let profiles: Vec<Value> = store::profiles()
-        .into_iter()
+        .iter()
         .map(|p| json!({ "name": p.name, "color": p.color, "channels": p.channels }))
         .collect();
     let doc = json!({
@@ -306,7 +306,7 @@ pub fn export_subscriptions(path: &Path) -> Result<()> {
     let content = match ext.as_str() {
         "csv" => {
             let mut s = String::from("Channel Id,Channel Url,Channel Title\n");
-            for c in &subs {
+            for c in subs.iter() {
                 s.push_str(&format!(
                     "{},http://www.youtube.com/channel/{},\"{}\"\n",
                     c.channel_id,
@@ -318,7 +318,7 @@ pub fn export_subscriptions(path: &Path) -> Result<()> {
         }
         "opml" | "xml" => {
             let mut s = String::from("<opml version=\"1.1\"><body><outline text=\"YouTube Subscriptions\" title=\"YouTube Subscriptions\">\n");
-            for c in &subs {
+            for c in subs.iter() {
                 let n = c.name.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
                 s.push_str(&format!(
                     "<outline text=\"{n}\" title=\"{n}\" type=\"rss\" xmlUrl=\"https://www.youtube.com/feeds/videos.xml?channel_id={}\"/>\n",

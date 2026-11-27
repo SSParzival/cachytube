@@ -1,0 +1,126 @@
+#!/bin/sh
+# Routes YouTube links to Cachytube and every other URL to the user's browser.
+# Supports --dry-run <url> for headless testing (prints "cachytube <url>" or "browser <url>").
+set -eu
+
+BROWSER="${CACHYTUBE_FALLBACK_BROWSER:-/usr/bin/brave-origin-nightly}"
+CACHYTUBE_BIN="${CACHYTUBE_BIN:-$HOME/.local/bin/cachytube}"
+FONTCONFIG="${XDG_DATA_HOME:-$HOME/.local/share}/Cachytube/fonts.conf"
+
+dry_run=0
+if [ "${1:-}" = "--dry-run" ]; then
+    dry_run=1
+    shift
+fi
+
+launch_browser() {
+    if [ "$dry_run" -eq 1 ]; then
+        printf 'browser %s\n' "$*"
+        exit 0
+    fi
+    exec "$BROWSER" "$@"
+}
+
+launch_cachytube() {
+    if [ "$dry_run" -eq 1 ]; then
+        printf 'cachytube %s\n' "$1"
+        exit 0
+    fi
+    if [ -x "$CACHYTUBE_BIN" ]; then
+        if [ -f "$FONTCONFIG" ]; then
+            exec env MALLOC_ARENA_MAX=2 FONTCONFIG_FILE="$FONTCONFIG" "$CACHYTUBE_BIN" "$1"
+        fi
+        exec env MALLOC_ARENA_MAX=2 "$CACHYTUBE_BIN" "$1"
+    fi
+    exec "$BROWSER" "$1"
+}
+
+# No URL or multiple arguments: hand straight to the browser.
+if [ "$#" -ne 1 ]; then
+    launch_browser "$@"
+fi
+
+url="$1"
+
+# Explicit bypass from Cachytube's own "Open on YouTube" menu or env var.
+if [ "${CACHYTUBE_BYPASS_ROUTER:-0}" = "1" ]; then
+    launch_browser "${url%#cachytube-browser}"
+fi
+case "$url" in
+    *"#cachytube-browser")
+        launch_browser "${url%#cachytube-browser}"
+        ;;
+esac
+
+# Lowercase copy for case-insensitive scheme/host matching.
+lower=$(printf '%s' "$url" | tr '[:upper:]' '[:lower:]')
+
+case "$lower" in
+    streamtube:*)
+        launch_cachytube "$url"
+        ;;
+    http://*|https://*)
+        ;;
+    *)
+        launch_browser "$url"
+        ;;
+esac
+
+# Strip scheme -> host + path
+no_scheme="${lower#*://}"
+host="${no_scheme%%/*}"
+host="${host%%\?*}"
+host="${host%%#*}"
+host="${host%%:*}"
+
+# Extract path+query (starting with '/'), stripping optional :port only before the first '/'
+if [ "$no_scheme" != "$host" ]; then
+    rest="${no_scheme#"$host"}"
+    case "$rest" in
+        :*)
+            case "$rest" in
+                */*) path="/${rest#*/}" ;;
+                *)   path="/" ;;
+            esac
+            ;;
+        /*) path="$rest" ;;
+        *)  path="/$rest" ;;
+    esac
+else
+    path="/"
+fi
+
+case "$host" in
+    youtu.be|www.youtu.be)
+        # Short video links: https://youtu.be/<id>
+        case "$path" in
+            /?*) launch_cachytube "$url" ;;
+            *)   launch_browser "$url" ;;
+        esac
+        ;;
+    youtube.com|www.youtube.com|m.youtube.com|music.youtube.com|youtube-nocookie.com|www.youtube-nocookie.com)
+        # Route YouTube home, videos, shorts, live, embeds, playlists, channels and search to Cachytube;
+        # keep account, sign-in, legal/help and Studio links in the browser.
+        case "$path" in
+            /|/\?*|/feed/subscriptions*|/feed/history*|\
+            /watch\?v=*|/watch\?*\&v=*|\
+            /shorts/?*|\
+            /live/?*|\
+            /embed/?*|\
+            /playlist\?list=*|/playlist\?*\&list=*|\
+            /channel/?*|\
+            /@?*|\
+            /c/?*|\
+            /user/?*|\
+            /results\?search_query=*|/results\?*\&search_query=*)
+                launch_cachytube "$url"
+                ;;
+            *)
+                launch_browser "$url"
+                ;;
+        esac
+        ;;
+    *)
+        launch_browser "$url"
+        ;;
+esac

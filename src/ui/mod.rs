@@ -1,5 +1,4 @@
 pub mod app;
-pub mod app_icon;
 pub mod cards;
 pub mod image_cache;
 pub mod pages;
@@ -30,50 +29,131 @@ pub struct Pal {
     pub chip_active_bg: Hsla,
     pub chip_active_fg: Hsla,
     pub overlay: Hsla,
+    /// highlight behind selected text
+    pub selection: Hsla,
 }
 
 impl Global for Pal {}
 
+/// Bisexual flag colours (stripes 2:1:2).
+pub const BI_PINK: u32 = 0xD60270;
+pub const BI_PURPLE: u32 = 0x9B4F96;
+pub const BI_BLUE: u32 = 0x0038A8;
+/// Luminous royal blue for Bisexual Midnight playback bars on AMOLED black (>= 3:1 contrast).
+pub const BI_MIDNIGHT_BLUE: u32 = 0x2658D8;
+
 impl Pal {
+    /// Dark is "Bisexual Midnight" on AMOLED: pure black surfaces, 1px borders to
+    /// separate them, flag colours for the accent, the active chip and links
+    /// (lightened only where text needs contrast). Text greys come from the
+    /// user's YouTube Enhancer theme (#cfcfcf / #c2c2c2).
     pub fn new(dark: bool, accent: u32) -> Self {
         if dark {
             Self {
                 dark,
-                bg: rgb(0x0f0f0f).into(),
-                surface: rgb(0x212121).into(),
-                surface2: rgb(0x282828).into(),
-                hover: rgb(0x3a3a3a).into(),
-                border: rgb(0x303030).into(),
-                text: rgb(0xf1f1f1).into(),
-                text2: rgb(0xaaaaaa).into(),
-                text3: rgb(0x717171).into(),
+                bg: rgb(0x000000).into(),
+                surface: rgb(0x000000).into(),
+                surface2: rgb(0x0a070d).into(),
+                hover: rgb(0x2a1a31).into(),
+                border: rgb(0x2b1f33).into(),
+                text: rgb(0xcfcfcf).into(),
+                text2: rgb(0xc2c2c2).into(),
+                text3: rgb(0x8c8794).into(),
                 accent: rgb(accent).into(),
-                link: rgb(0x3ea6ff).into(),
-                chip: rgb(0x272727).into(),
-                chip_active_bg: rgb(0xf1f1f1).into(),
-                chip_active_fg: rgb(0x0f0f0f).into(),
+                link: rgb(0x8aa6f2).into(),
+                chip: rgb(0x110b15).into(),
+                chip_active_bg: rgb(BI_PURPLE).into(),
+                chip_active_fg: rgb(0xffffff).into(),
                 overlay: hsla(0., 0., 0., 0.8),
+                selection: rgb(BI_MIDNIGHT_BLUE).opacity(0.6).into(),
             }
         } else {
             Self {
                 dark,
-                bg: rgb(0xffffff).into(),
-                surface: rgb(0xf2f2f2).into(),
+                bg: rgb(0xf4f3f8).into(),
+                surface: rgb(0xffffff).into(),
                 surface2: rgb(0xffffff).into(),
-                hover: rgb(0xe5e5e5).into(),
-                border: rgb(0xe0e0e0).into(),
-                text: rgb(0x0f0f0f).into(),
-                text2: rgb(0x606060).into(),
-                text3: rgb(0x909090).into(),
+                hover: rgb(0xe6e3ef).into(),
+                border: rgb(0xdcd8e6).into(),
+                text: rgb(0x16132a).into(),
+                text2: rgb(0x5a5570).into(),
+                text3: rgb(0x77718f).into(),
                 accent: rgb(accent).into(),
-                link: rgb(0x065fd4).into(),
-                chip: rgb(0xf2f2f2).into(),
-                chip_active_bg: rgb(0x0f0f0f).into(),
+                link: rgb(BI_BLUE).into(),
+                chip: rgb(0xebe8f2).into(),
+                chip_active_bg: rgb(BI_PURPLE).into(),
                 chip_active_fg: rgb(0xffffff).into(),
                 overlay: hsla(0., 0., 0., 0.8),
+                selection: rgb(BI_BLUE).opacity(0.28).into(),
             }
         }
     }
+}
+
+/// Smooth Bisexual Midnight gradient colour at `t` in `[0.0, 1.0]`
+/// (`BI_PINK` -> `BI_PURPLE` -> `BI_MIDNIGHT_BLUE`).
+pub fn bi_midnight_color(t: f32) -> Hsla {
+    let t = t.clamp(0.0, 1.0);
+    let lerp_rgb = |a: u32, b: u32, k: f32| -> Rgba {
+        let ch = |c: u32, shift: u32| ((c >> shift) & 0xFF) as f32 / 255.0;
+        let mix = |x: f32, y: f32| x + (y - x) * k;
+        Rgba {
+            r: mix(ch(a, 16), ch(b, 16)),
+            g: mix(ch(a, 8), ch(b, 8)),
+            b: mix(ch(a, 0), ch(b, 0)),
+            a: 1.0,
+        }
+    };
+    if t <= 0.5 {
+        lerp_rgb(BI_PINK, BI_PURPLE, t * 2.0).into()
+    } else {
+        lerp_rgb(BI_PURPLE, BI_MIDNIGHT_BLUE, (t - 0.5) * 2.0).into()
+    }
+}
+
+/// Horizontal Bisexual Midnight gradient fill showing the `[start, end]` part of the
+/// full `[0.0, 1.0]` gradient, so pieces split by chapter gaps join seamlessly.
+pub fn bi_midnight_bar_fill(start: f32, end: f32) -> Div {
+    let a = start.clamp(0.0, 1.0);
+    let b = end.clamp(a, 1.0);
+    if a < 0.5 && b > 0.5 {
+        let span = (b - a).max(f32::EPSILON);
+        let mid = ((0.5 - a) / span).clamp(0.0, 1.0);
+        div()
+            .flex()
+            .size_full()
+            .child(
+                div().h_full().w(relative(mid)).bg(linear_gradient(
+                    90.,
+                    linear_color_stop(bi_midnight_color(a), 0.),
+                    linear_color_stop(bi_midnight_color(0.5), 1.),
+                )),
+            )
+            .child(
+                div().h_full().flex_1().bg(linear_gradient(
+                    90.,
+                    linear_color_stop(bi_midnight_color(0.5), 0.),
+                    linear_color_stop(bi_midnight_color(b), 1.),
+                )),
+            )
+    } else {
+        div().size_full().bg(linear_gradient(
+            90.,
+            linear_color_stop(bi_midnight_color(a), 0.),
+            linear_color_stop(bi_midnight_color(b), 1.),
+        ))
+    }
+}
+
+/// Thin flag stripe (pink 2, purple 1, blue 2), drawn under the masthead.
+pub fn flag_stripe(h: Pixels) -> Div {
+    div()
+        .flex()
+        .w_full()
+        .h(h)
+        .child(div().h_full().w(relative(0.4)).bg(rgb(BI_PINK)))
+        .child(div().h_full().w(relative(0.2)).bg(rgb(BI_PURPLE)))
+        .child(div().h_full().w(relative(0.4)).bg(rgb(BI_BLUE)))
 }
 
 pub fn pal(cx: &App) -> Pal {
@@ -94,12 +174,33 @@ pub fn apply_theme(window: Option<&mut Window>, cx: &mut App) {
         window,
         cx,
     );
-    // text cursor, focus rings and selections follow the accent color
+    // text cursor and focus rings follow the accent color
     let t = gpui_kit::component::Theme::global_mut(cx);
     t.caret = p.accent;
     t.ring = p.accent;
-    t.selection = p.accent.opacity(0.35);
+    t.selection = p.selection;
+    // Sync to gpui-base so SelectableText and TextView pick up the updated selection highlight.
+    gpui_kit::component::Theme::sync_base(cx);
     cx.refresh_windows();
+}
+
+// ───────────────────────── pointer ─────────────────────────
+
+thread_local! {
+    static PLATFORM: std::cell::RefCell<Option<std::rc::Rc<dyn Platform>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn set_platform(p: std::rc::Rc<dyn Platform>) {
+    PLATFORM.with(|s| *s.borrow_mut() = Some(p));
+}
+
+/// Hides the mouse pointer until it moves again (over a video left alone).
+pub fn hide_cursor() {
+    PLATFORM.with(|s| {
+        if let Some(p) = s.borrow().as_ref() {
+            p.hide_cursor_until_mouse_moves();
+        }
+    });
 }
 
 // ───────────────────────── icons ─────────────────────────
@@ -221,7 +322,7 @@ pub fn toast_with_actions(cx: &mut App, text: impl Into<SharedString>, mut actio
 
 // ───────────────────────── small builders ─────────────────────────
 
-/// Circular icon button (YouTube style).
+/// Classic square-cornered icon button.
 pub fn icon_button(id: impl Into<ElementId>, name: &str, cx: &App) -> Stateful<Div> {
     let p = pal(cx);
     div()
@@ -230,8 +331,8 @@ pub fn icon_button(id: impl Into<ElementId>, name: &str, cx: &App) -> Stateful<D
         .flex_none()
         .items_center()
         .justify_center()
-        .size_10()
-        .rounded_full()
+        .size_9()
+        .rounded_sm()
         .cursor_pointer()
         .text_color(p.text)
         .hover(move |s| s.bg(p.hover))
@@ -250,7 +351,9 @@ pub fn pill(id: impl Into<ElementId>, icon_name: Option<&str>, label: impl Into<
         .gap_2()
         .h_9()
         .px_4()
-        .rounded_full()
+        .rounded_sm()
+        .border_1()
+        .border_color(p.border)
         .bg(p.chip)
         .cursor_pointer()
         .text_sm()
@@ -268,7 +371,7 @@ pub fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, active: bo
         .flex_none()
         .px_3()
         .py_1p5()
-        .rounded_lg()
+        .rounded_sm()
         .text_sm()
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
@@ -362,17 +465,17 @@ pub fn avatar(url: Option<&str>, size: Pixels, name: &str, cx: &App) -> AnyEleme
         Some(u) if !u.is_empty() => img(SharedString::from(crate::api::json::limit_avatar(u)))
             .size(size)
             .flex_none()
-            .rounded_full()
+            .rounded_sm()
             .object_fit(ObjectFit::Cover)
             .with_fallback({
                 let n = name.chars().next().unwrap_or('?').to_uppercase().to_string();
-                move || div().size_full().rounded_full().bg(rgb(0x5c6bc0)).flex().items_center().justify_center().text_color(white()).child(n.clone()).into_any_element()
+                move || div().size_full().rounded_sm().bg(rgb(BI_PURPLE)).flex().items_center().justify_center().text_color(white()).child(n.clone()).into_any_element()
             })
             .into_any_element(),
         _ => div()
             .size(size)
             .flex_none()
-            .rounded_full()
+            .rounded_sm()
             .bg(p.hover)
             .flex()
             .items_center()
@@ -385,29 +488,146 @@ pub fn avatar(url: Option<&str>, size: Pixels, name: &str, cx: &App) -> AnyEleme
 
 pub fn copy_to_clipboard(text: String, cx: &mut App) {
     cx.write_to_clipboard(ClipboardItem::new_string(text));
-    toast(cx, "Link copied to clipboard");
+    toast(cx, "Copied to clipboard");
 }
 
-/// Brand colors of the Stream Tube logo.
-pub const BRAND_PINK: u32 = 0xF0307E;
-pub const BRAND_VIOLET: u32 = 0x7A3CF5;
-
-/// The Stream Tube app logo.
-/// The logo, in the current accent colour.
+/// The app logo: the same icon as the desktop launcher.
 pub fn logo(size: Pixels) -> Img {
-    let accent = app_icon::icon_accent(crate::store::settings_snapshot().accent);
-    img(SharedString::from(format!("brand/logo-{accent:06x}.svg"))).size(size).flex_none()
+    img(SharedString::from("brand/logo.svg")).size(size).flex_none()
 }
 
-/// "Stream Tube" wordmark next to the logo.
+/// "Cachy" + "Tube" in a box, like the 2005-2017 YouTube wordmark.
 pub fn wordmark(cx: &App) -> Div {
     let p = pal(cx);
     div()
         .flex()
-        .items_baseline()
-        .gap(px(5.))
+        .items_center()
+        .gap(px(2.))
         .text_lg()
         .font_weight(FontWeight::BOLD)
-        .child(div().text_color(p.text).child("Stream"))
-        .child(div().text_color(p.accent).child("Tube"))
+        .child(div().text_color(p.text).child("Cachy"))
+        .child(div().px(px(4.)).rounded_sm().bg(p.accent).text_color(white()).child("Tube"))
+}
+
+#[cfg(test)]
+mod theme_tests {
+    use super::{BI_BLUE, BI_PINK, BI_PURPLE, Pal};
+    use gpui_kit::{Hsla, rgb, white};
+
+    /// WCAG 2 relative luminance of an sRGB colour.
+    fn lum(c: Hsla) -> f32 {
+        let c = c.to_rgb();
+        let ch = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+        0.2126 * ch(c.r) + 0.7152 * ch(c.g) + 0.0722 * ch(c.b)
+    }
+
+    fn contrast(a: Hsla, b: Hsla) -> f32 {
+        let (x, y) = (lum(a), lum(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    fn hex(c: u32) -> Hsla {
+        rgb(c).into()
+    }
+
+    #[test]
+    fn flag_colours_are_exact() {
+        assert_eq!((BI_PINK, BI_PURPLE, BI_BLUE), (0xD60270, 0x9B4F96, 0x0038A8));
+    }
+
+    #[test]
+    fn midnight_is_the_default_look() {
+        let s = crate::store::Settings::default();
+        assert_eq!(s.theme, "dark");
+        assert_eq!(s.accent, BI_PINK);
+        assert!(s.thumb_radius <= 2.0, "classic square thumbnails");
+        assert!(!s.ambient_mode, "no glow");
+        let p = Pal::new(true, s.accent);
+        assert!(p.dark);
+        assert_eq!(p.chip_active_bg, hex(BI_PURPLE));
+        // AMOLED: the page and the bars are pure black
+        assert_eq!((p.bg, p.surface), (hex(0x000000), hex(0x000000)));
+        assert_eq!((p.text, p.text2), (hex(0xcfcfcf), hex(0xc2c2c2)));
+    }
+
+    #[test]
+    fn text_is_readable_in_both_palettes() {
+        for dark in [true, false] {
+            let p = Pal::new(dark, BI_PINK);
+            for (name, fg, bg, min) in [
+                ("text/bg", p.text, p.bg, 7.0),
+                ("text/surface", p.text, p.surface, 7.0),
+                ("text/chip", p.text, p.chip, 7.0),
+                ("text/hover", p.text, p.hover, 4.5),
+                ("text2/bg", p.text2, p.bg, 4.5),
+                ("text2/surface", p.text2, p.surface, 4.5),
+                ("link/bg", p.link, p.bg, 4.5),
+                ("link/surface", p.link, p.surface, 4.5),
+                ("chip active", p.chip_active_fg, p.chip_active_bg, 4.5),
+                ("text3/bg", p.text3, p.bg, 3.0),
+            ] {
+                let c = contrast(fg, bg);
+                assert!(c >= min, "{} {name}: {c:.2} < {min}", if dark { "dark" } else { "light" });
+            }
+        }
+    }
+
+    #[test]
+    fn white_reads_on_every_accent_choice() {
+        // the subscribe button, the "Tube" box and the update button put white text on the accent
+        for a in [BI_PINK, BI_PURPLE, 0x3a6fe0, 0xff0033] {
+            let c = contrast(white(), hex(a));
+            assert!(c >= 3.0, "{a:06x}: {c:.2}");
+        }
+        assert!(contrast(white(), hex(BI_PINK)) >= 4.5);
+    }
+
+    #[test]
+    fn selected_text_stands_out_and_stays_readable() {
+        for dark in [true, false] {
+            let p = Pal::new(dark, BI_PINK);
+            // the highlight as drawn: alpha-blended over the page
+            let (sel, bg) = (p.selection.to_rgb(), p.bg.to_rgb());
+            let mix = |s: f32, b: f32| s * sel.a + b * (1.0 - sel.a);
+            let shown: Hsla = gpui_kit::Rgba { r: mix(sel.r, bg.r), g: mix(sel.g, bg.g), b: mix(sel.b, bg.b), a: 1.0 }.into();
+            assert!(contrast(shown, p.bg) >= 1.6, "{dark}: highlight must be visible");
+            assert!(contrast(p.text, shown) >= 4.5, "{dark}: selected text must stay readable");
+        }
+    }
+
+    #[test]
+    fn playback_bar_runs_pink_purple_midnight_blue() {
+        use super::{BI_MIDNIGHT_BLUE, bi_midnight_color};
+        assert_eq!(bi_midnight_color(0.0).to_rgb(), hex(BI_PINK).to_rgb());
+        assert_eq!(bi_midnight_color(0.5).to_rgb(), hex(BI_PURPLE).to_rgb());
+        assert_eq!(bi_midnight_color(1.0).to_rgb(), hex(BI_MIDNIGHT_BLUE).to_rgb());
+        // out-of-range positions clamp to the ends
+        assert_eq!(bi_midnight_color(-1.0).to_rgb(), bi_midnight_color(0.0).to_rgb());
+        assert_eq!(bi_midnight_color(2.0).to_rgb(), bi_midnight_color(1.0).to_rgb());
+        // every point of the bar stays visible on the AMOLED page
+        let bg = hex(0x000000);
+        for i in 0..=20 {
+            let c = contrast(bi_midnight_color(i as f32 / 20.0), bg);
+            assert!(c >= 3.0, "{i}: {c:.2}");
+        }
+    }
+
+    #[test]
+    fn controls_stand_out_from_the_page() {
+        let p = Pal::new(true, BI_PINK);
+        assert!(contrast(p.border, p.bg) > 1.2, "borders must show on black");
+        assert!(contrast(p.hover, p.bg) > 1.2, "hover must be visible");
+        assert!(contrast(p.accent, p.bg) >= 3.0, "accent marks (progress bar) need 3:1");
+    }
+
+    #[test]
+    fn icon_matches_the_desktop_theme() {
+        // same recipe as the user's Sweet-Purple-Filled launchers: 96px AMOLED plate,
+        // rx 22, 2.5px flag-gradient outline, glyph in the same gradient
+        let svg = include_str!("../../assets/logo.svg");
+        for part in ["viewBox=\"0 0 96 96\"", "rx=\"22\"", "stroke-width=\"2.5\"", "#110A16", "#000000", "#D60270", "#AB6EF6", "#608CF6"] {
+            assert!(svg.contains(part), "{part} missing");
+        }
+        assert!(!svg.contains("<image"), "vector only, no embedded bitmap");
+    }
 }

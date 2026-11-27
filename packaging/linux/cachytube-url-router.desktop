@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Brave
+GenericName=Web Browser
+Comment=Web browser (YouTube links open in Cachytube)
+Exec=/home/ssparzival/.local/bin/cachytube-url-router %U
+Icon=brave-origin-nightly
+Terminal=false
+NoDisplay=true
+Categories=Network;WebBrowser;
+MimeType=x-scheme-handler/http;x-scheme-handler/https;text/html;x-scheme-handler/streamtube;

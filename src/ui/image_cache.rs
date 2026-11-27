@@ -77,6 +77,13 @@ impl Slot {
     }
 }
 
+/// Video thumbnails (YouTube's or DeArrow's) are only ever drawn as cards (about
+/// 370px wide on a 2560px screen with 6 columns), so they are kept at 480x270: a
+/// quarter of the memory of a 1280x720 one. Banners and other images keep the larger limit.
+fn max_size(url: &str) -> (u32, u32) {
+    if url.contains("ytimg.com/vi") || url.contains("dearrow-thumb.ajay.app/") { (480, 270) } else { (MAX_W, MAX_H) }
+}
+
 /// Downloads an image and decodes it (BGRA, like gpui), shrinking oversized ones.
 fn fetch_decode(url: &str) -> anyhow::Result<Arc<RenderImage>> {
     let bytes = crate::api::http::get_bytes(url, &[])?;
@@ -85,10 +92,14 @@ fn fetch_decode(url: &str) -> anyhow::Result<Arc<RenderImage>> {
     }
     let img = image::load_from_memory(&bytes)?;
     let (w, h) = (img.width(), img.height());
-    let mut rgba = if w > MAX_W || h > MAX_H {
-        let k = (MAX_W as f32 / w as f32).min(MAX_H as f32 / h as f32);
+    let (max_w, max_h) = max_size(url);
+    let mut rgba = if w > max_w || h > max_h {
+        let k = (max_w as f32 / w as f32).min(max_h as f32 / h as f32);
         let (nw, nh) = (((w as f32 * k).round() as u32).max(1), ((h as f32 * k).round() as u32).max(1));
-        image::imageops::resize(&img.into_rgba8(), nw, nh, image::imageops::FilterType::Triangle)
+        let small = image::imageops::resize(&img.into_rgba8(), nw, nh, image::imageops::FilterType::Triangle);
+        // the full-size decode just freed is several times the kept image
+        crate::mem::trim_soon();
+        small
     } else {
         img.into_rgba8()
     };
@@ -155,7 +166,7 @@ fn animated(bytes: &[u8]) -> Option<smallvec::SmallVec<[image::Frame; 1]>> {
 }
 
 /// Decoded images above this are freed, least recently shown first.
-const BUDGET_BYTES: usize = 160 * 1024 * 1024;
+const BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 struct Entry {
     item: Slot,
@@ -193,8 +204,7 @@ pub fn init(cx: &mut App) -> Entity<LruImageCache> {
                     .collect();
                 sizes.sort_by(|a, b| b.0.cmp(&a.0));
                 let total: usize = sizes.iter().map(|s| s.0).sum();
-                format!("images={} decoded={}MB largest={:?}
-", sizes.len(), total / 1048576, sizes.iter().take(5).map(|s| &s.1).collect::<Vec<_>>())
+                format!("images={} decoded={}MB largest={:?}\n", sizes.len(), total / 1048576, sizes.iter().take(5).map(|s| &s.1).collect::<Vec<_>>())
             });
             use std::io::Write;
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
@@ -276,9 +286,162 @@ pub fn on_navigate(cx: &mut App) {
         let _ = cx.update(|cx| {
             let freed = images.update(cx, |c, cx| c.trim(cx));
             if freed {
+                crate::mem::trim_soon();
                 crate::ui::app::refresh_all_pages(cx);
             }
         });
     })
     .detach();
+}
+
+// ───────────────────────── animated images ─────────────────────────
+
+/// A GIF or animated WebP (a comment's image) drawn at its own frame rate and only
+/// while on screen. gpui's `img` asks for a new frame on every display refresh while
+/// any animated image exists, re-rendering the whole page 60 times a second even
+/// when the image is scrolled away or shows 10 frames a second.
+pub struct AnimatedImage {
+    id: ElementId,
+    uri: SharedUri,
+    size: Size<Pixels>,
+    radius: Pixels,
+}
+
+pub fn animated_image(id: impl Into<ElementId>, uri: impl Into<SharedUri>, size: Size<Pixels>, radius: Pixels) -> AnimatedImage {
+    AnimatedImage { id: id.into(), uri: uri.into(), size, radius }
+}
+
+/// When the animation started, and the redraw already asked for.
+struct AnimClock {
+    start: std::time::Instant,
+    wake: Option<std::time::Instant>,
+}
+
+/// The frame showing `elapsed` into a loop with these frame times, and how long it stays.
+fn frame_at(delays: &[std::time::Duration], elapsed: std::time::Duration) -> (usize, std::time::Duration) {
+    let total: std::time::Duration = delays.iter().sum();
+    if delays.is_empty() || total.is_zero() {
+        return (0, std::time::Duration::MAX);
+    }
+    let mut t = std::time::Duration::from_nanos((elapsed.as_nanos() % total.as_nanos()) as u64);
+    for (i, d) in delays.iter().enumerate() {
+        if t < *d {
+            return (i, *d - t);
+        }
+        t -= *d;
+    }
+    (0, delays[0])
+}
+
+impl IntoElement for AnimatedImage {
+    type Element = Self;
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for AnimatedImage {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<(Arc<RenderImage>, usize)>;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, ()) {
+        let mut style = Style::default();
+        style.size.width = self.size.width.into();
+        style.size.height = self.size.height.into();
+        style.flex_shrink = 0.;
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let images = cx.try_global::<Images>()?.0.clone();
+        let resource = Resource::Uri(self.uri.clone());
+        let data = images.update(cx, |c, cx| c.load(&resource, window, cx))?.ok()?;
+        let frames = data.frame_count();
+        let animate = frames > 1 && window.is_window_active() && !cx.reduce_motion() && window.content_mask().bounds.intersects(&bounds);
+        let view = window.current_view();
+        let frame = window.with_element_state(id?, |clock: Option<AnimClock>, window| {
+            let now = std::time::Instant::now();
+            let mut clock = clock.unwrap_or(AnimClock { start: now, wake: None });
+            if !animate {
+                return (0, clock);
+            }
+            let delays: Vec<std::time::Duration> = (0..frames).map(|i| data.delay(i).into()).collect();
+            let (frame, left) = frame_at(&delays, now - clock.start);
+            // one pending redraw at a time, at the moment the next frame is due
+            if clock.wake.is_none_or(|w| w <= now) && left != std::time::Duration::MAX {
+                clock.wake = Some(now + left);
+                window
+                    .spawn(cx, async move |cx| {
+                        cx.background_executor().timer(left).await;
+                        let _ = cx.update(|_, cx| cx.notify(view));
+                    })
+                    .detach();
+            }
+            (frame, clock)
+        });
+        Some((data, frame))
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        state: &mut Self::PrepaintState,
+        window: &mut Window,
+        _: &mut App,
+    ) {
+        if let Some((data, frame)) = state.take() {
+            let _ = window.paint_image(bounds, bounds, Corners::all(self.radius), data, frame, false);
+        }
+    }
+}
+
+#[cfg(test)]
+mod anim_tests {
+    use super::frame_at;
+    use std::time::Duration;
+
+    #[test]
+    fn frames_follow_their_own_delays_and_loop() {
+        let ms = Duration::from_millis;
+        let d = [ms(100), ms(50), ms(200)];
+        assert_eq!(frame_at(&d, ms(0)), (0, ms(100)));
+        assert_eq!(frame_at(&d, ms(120)), (1, ms(30)));
+        assert_eq!(frame_at(&d, ms(150)), (2, ms(200)));
+        assert_eq!(frame_at(&d, ms(350 + 10)), (0, ms(90)), "loops");
+        assert_eq!(frame_at(&[], ms(5)).0, 0);
+        assert_eq!(frame_at(&[Duration::ZERO], ms(5)), (0, Duration::MAX), "no timing: stays still");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_H, MAX_W, max_size};
+
+    #[test]
+    fn thumbnails_are_kept_small_and_banners_sharp() {
+        assert_eq!(max_size("https://i.ytimg.com/vi/aqz-KE-bpKQ/hq720.jpg"), (480, 270));
+        assert_eq!(max_size("https://i.ytimg.com/vi_webp/aqz-KE-bpKQ/maxresdefault.webp"), (480, 270));
+        assert_eq!(max_size("https://yt3.googleusercontent.com/banner=w2560"), (MAX_W, MAX_H));
+        let dearrow = crate::api::services::dearrow_thumbnail_url("aqz-KE-bpKQ", 12.5);
+        assert_eq!(max_size(&dearrow), (480, 270), "DeArrow thumbnails are card thumbnails too");
+    }
 }

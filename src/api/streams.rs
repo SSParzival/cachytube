@@ -38,6 +38,8 @@ pub fn prefetch(video_id: &str) {
     let id = video_id.to_string();
     std::thread::spawn(move || {
         let _ = get_streams(&id);
+        // playback picks its speed from this too (music always starts at 1x)
+        let _ = crate::api::innertube::is_music(&id);
     });
 }
 
@@ -48,11 +50,22 @@ pub fn prefetch_on_hover(video_id: &str) {
     let seq = SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     let id = video_id.to_string();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(400));
+        std::thread::sleep(std::time::Duration::from_millis(180));
         if SEQ.load(Ordering::SeqCst) == seq {
             prefetch(&id);
         }
     });
+}
+
+/// Pre-warms the anonymous visitor ID on a background thread during startup so
+/// the first video click does not pay an extra serial roundtrip.
+pub fn prewarm_visitor() {
+    std::thread::Builder::new()
+        .name("prewarm-visitor".into())
+        .spawn(|| {
+            let _ = visitor_data();
+        })
+        .ok();
 }
 
 fn resolve(video_id: &str) -> Result<StreamInfo> {
@@ -160,6 +173,13 @@ fn inflight_lock(id: &str) -> std::sync::Arc<parking_lot::Mutex<()>> {
 pub fn visitor_data() -> Option<String> {
     use parking_lot::Mutex;
     static VD: Mutex<Option<(String, std::time::Instant)>> = Mutex::new(None);
+    static FETCH_LOCK: Mutex<()> = Mutex::new(());
+    if let Some((v, t)) = VD.lock().clone() {
+        if t.elapsed() < std::time::Duration::from_secs(6 * 3600) {
+            return Some(v);
+        }
+    }
+    let _g = FETCH_LOCK.lock();
     if let Some((v, t)) = VD.lock().clone() {
         if t.elapsed() < std::time::Duration::from_secs(6 * 3600) {
             return Some(v);
@@ -276,12 +296,24 @@ fn hls_client(video_id: &str, c: HlsClient) -> Result<StreamInfo> {
     let r = if c.visitor {
         call(&visitor_data().unwrap_or_default())?
     } else {
-        // the kept visitor first, then fresh ones (each new request is a new visitor)
+        // try the kept visitor once, then fresh visitors (clear kept immediately on error or missing HLS)
         let mut last = None;
-        for attempt in 0..5 {
-            let kept = IOS_VISITOR.lock().clone();
-            let vd = if attempt % 2 == 0 { kept.clone() } else { String::new() };
-            let r = call(&vd)?;
+        let mut last_err = None;
+        let kept = IOS_VISITOR.lock().clone();
+        let max_attempts = if kept.is_empty() { 4 } else { 5 };
+        for attempt in 0..max_attempts {
+            let vd = if attempt == 0 && !kept.is_empty() { kept.clone() } else { String::new() };
+            let r = match call(&vd) {
+                Ok(r) => r,
+                Err(e) => {
+                    if !vd.is_empty() {
+                        IOS_VISITOR.lock().clear();
+                        last_err = Some(e);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            };
             if has_hls(&r) {
                 if vd.is_empty() {
                     if let Some(v) = r.pointer("/responseContext/visitorData").and_then(Value::as_str) {
@@ -291,34 +323,61 @@ fn hls_client(video_id: &str, c: HlsClient) -> Result<StreamInfo> {
                 last = Some(r);
                 break;
             }
-            if !kept.is_empty() && vd == kept && attempt >= 2 {
+            if !vd.is_empty() {
                 IOS_VISITOR.lock().clear();
             }
             last = Some(r);
         }
-        last.ok_or_else(|| anyhow!("{label}: no response"))?
+        last.ok_or_else(|| last_err.unwrap_or_else(|| anyhow!("{label}: no response")))?
     };
     let mut info = parse_player(&r);
     let hls = info.hls_url.clone().ok_or_else(|| anyhow!("{label}: no HLS manifest"))?;
     // adaptive URLs from this client need a PO token; only the HLS path is usable
     info.audio.clear();
     info.muxed.clear();
-    let (video, audio) = hls_variants(&hls).unwrap_or_default();
+    let (video, audio, master_text) = hls_variants(&hls).unwrap_or_default();
     info.video = video;
     // audio renditions (dubbed tracks): only names, the proxy picks the playlist
     info.audio = audio;
     info.hls_only = true;
     info.source = c.source;
+    if !info.is_live && !master_text.is_empty() {
+        let audio_pick = hls_audio_choice(&info, None);
+        crate::player::proxy::cache_and_prewarm_hls(
+            &hls,
+            master_text,
+            s.default_quality,
+            audio_pick.as_deref(),
+        );
+    }
     Ok(info)
 }
 
 /// The variants of an HLS master playlist, as formats for the quality menu,
-/// plus its audio renditions (one per language, `audio_language` = display name).
-fn hls_variants(master_url: &str) -> Result<(Vec<StreamFormat>, Vec<StreamFormat>)> {
+/// plus its audio renditions (one per language, `audio_language` = display name),
+/// plus the raw master playlist text so the proxy does not fetch it a second time.
+fn hls_variants(master_url: &str) -> Result<(Vec<StreamFormat>, Vec<StreamFormat>, String)> {
     let text = http::get_text(master_url)?;
+    let (out, audio) = parse_hls_master(&text);
+    Ok((out, audio, text))
+}
+
+pub(crate) fn parse_hls_master(text: &str) -> (Vec<StreamFormat>, Vec<StreamFormat>) {
     let attr = |l: &str, k: &str| -> Option<String> {
-        let rest = l.split(&format!("{k}=")).nth(1)?;
-        Some(if let Some(q) = rest.strip_prefix('"') { q.split('"').next()?.to_string() } else { rest.split(',').next()?.to_string() })
+        let mut search = l;
+        loop {
+            let i = search.find(&format!("{k}="))?;
+            let before = search[..i].chars().last();
+            let rest = &search[i + k.len() + 1..];
+            if matches!(before, Some(':') | Some(',')) {
+                return Some(if let Some(q) = rest.strip_prefix('"') {
+                    q.split('"').next()?.to_string()
+                } else {
+                    rest.split(',').next()?.to_string()
+                });
+            }
+            search = rest;
+        }
     };
     let mut out: Vec<StreamFormat> = Vec::new();
     let mut audio: Vec<StreamFormat> = Vec::new();
@@ -332,7 +391,6 @@ fn hls_variants(master_url: &str) -> Result<(Vec<StreamFormat>, Vec<StreamFormat
                         is_audio: true,
                         audio_default: name.to_lowercase().contains("original"),
                         // the rendition's language code
-                        quality_label: attr(l, "LANGUAGE").unwrap_or_default(),
                         audio_language: Some(name),
                         ..Default::default()
                     });
@@ -349,12 +407,18 @@ fn hls_variants(master_url: &str) -> Result<(Vec<StreamFormat>, Vec<StreamFormat
             .unwrap_or((0, 0));
         let fps = attr(l, "FRAME-RATE").and_then(|f| f.parse::<f64>().ok()).unwrap_or(0.0) as u32;
         let bitrate = attr(l, "BANDWIDTH").and_then(|b| b.parse().ok()).unwrap_or(0);
+        let codecs = attr(l, "CODECS").unwrap_or_default();
         let class = quality_class(w, h);
-        // one entry per quality: keep the higher-bitrate variant
+        // one entry per quality: keep SDR over HDR, then the higher-bitrate variant
+        // (and its matching codecs/dimensions)
         if let Some(e) = out.iter_mut().find(|e| quality_class(e.width, e.height) == class && e.fps == fps) {
-            if bitrate > e.bitrate {
+            let key = |c: &str, b: u64| (!is_hdr_codecs(c), b);
+            if key(&codecs, bitrate) > key(&e.codecs, e.bitrate) {
                 e.bitrate = bitrate;
                 e.url = url.trim().to_string();
+                e.codecs = codecs;
+                e.width = w;
+                e.height = h;
             }
             continue;
         }
@@ -362,19 +426,18 @@ fn hls_variants(master_url: &str) -> Result<(Vec<StreamFormat>, Vec<StreamFormat
             itag: 0,
             url: url.trim().to_string(),
             mime: "application/vnd.apple.mpegurl".into(),
-            codecs: attr(l, "CODECS").unwrap_or_default(),
+            codecs,
             bitrate,
             width: w,
             height: h,
             fps,
-            quality_label: format!("{class}p{}", if fps > 30 { fps.to_string() } else { String::new() }),
             ..Default::default()
         });
     }
     if audio.len() < 2 {
         audio.clear();
     }
-    Ok((out, audio))
+    (out, audio)
 }
 
 /// NAME="..." of an #EXT-X-MEDIA line.
@@ -383,8 +446,8 @@ pub fn hls_media_name(l: &str) -> Option<String> {
     Some(rest.split('"').next()?.to_string())
 }
 
-/// Which HLS audio rendition to play: the user's pick, else the original
-/// (when forced) or the interface-language dub, else the original.
+/// Which HLS audio rendition to play: the user's pick, else the original (never an
+/// auto-dubbed track).
 pub fn hls_audio_choice(info: &StreamInfo, picked: Option<&str>) -> Option<String> {
     if info.audio.is_empty() {
         return None;
@@ -392,18 +455,7 @@ pub fn hls_audio_choice(info: &StreamInfo, picked: Option<&str>) -> Option<Strin
     if let Some(p) = picked {
         return Some(p.to_string());
     }
-    let st = crate::store::settings_snapshot();
-    let original = info.audio.iter().find(|a| a.audio_default).and_then(|a| a.audio_language.clone());
-    if !st.original_audio {
-        let lang = st.language.to_lowercase();
-        if let Some(a) = info.audio.iter().find(|a| {
-            let code = a.quality_label.to_lowercase();
-            !lang.is_empty() && (code == lang || code.starts_with(&format!("{lang}-")))
-        }) {
-            return a.audio_language.clone();
-        }
-    }
-    original
+    info.audio.iter().find(|a| a.audio_default).and_then(|a| a.audio_language.clone())
 }
 
 fn android_vr(video_id: &str) -> Result<StreamInfo> {
@@ -457,7 +509,6 @@ fn parse_format(f: &Value) -> Option<StreamFormat> {
         width: f.get("width").and_then(Value::as_u64).unwrap_or(0) as u32,
         height: f.get("height").and_then(Value::as_u64).unwrap_or(0) as u32,
         fps: f.get("fps").and_then(Value::as_u64).unwrap_or(0) as u32,
-        quality_label: f.get("qualityLabel").and_then(Value::as_str).unwrap_or("").to_string(),
         audio_language: f
             .pointer("/audioTrack/displayName")
             .and_then(Value::as_str)
@@ -507,14 +558,14 @@ fn parse_player(r: &Value) -> StreamInfo {
         .flatten()
     {
         let url = s(t, "/baseUrl").unwrap_or_default();
-        if url.is_empty() {
+        // "asr" tracks are YouTube's speech recognition: left out with the other AI features
+        if url.is_empty() || t.get("kind").and_then(Value::as_str) == Some("asr") {
             continue;
         }
         info.captions.push(CaptionTrack {
             lang: s(t, "/languageCode").unwrap_or_default(),
             name: t.get("name").map(text).unwrap_or_default(),
             url: format!("{}&fmt=vtt", url.replace("&fmt=srv3", "")),
-            auto: t.get("kind").and_then(Value::as_str) == Some("asr"),
         });
     }
     if let Some(spec) = r
@@ -680,7 +731,6 @@ pub fn ytdlp_streams(video_id: &str) -> Result<StreamInfo> {
             width: f.get("width").and_then(Value::as_u64).unwrap_or(0) as u32,
             height,
             fps: f.get("fps").and_then(Value::as_f64).unwrap_or(0.0) as u32,
-            quality_label: if height > 0 { format!("{height}p") } else { String::new() },
             audio_language: s(f, "/language"),
             audio_default: f.get("language_preference").and_then(Value::as_i64).unwrap_or(0) >= 0,
             content_length: f.get("filesize").and_then(Value::as_u64),
@@ -695,19 +745,15 @@ pub fn ytdlp_streams(video_id: &str) -> Result<StreamInfo> {
             info.video.push(sf);
         }
     }
-    for (lang, tracks, auto) in [("subtitles", &v["subtitles"], false), ("automatic_captions", &v["automatic_captions"], true)] {
-        let _ = lang;
-        if let Some(m) = tracks.as_object() {
+    // only uploaded subtitles: yt-dlp's "automatic_captions" are speech recognition and machine translation
+    {
+        if let Some(m) = v["subtitles"].as_object() {
             for (code, list) in m {
-                if auto && !code.ends_with("-orig") && info.captions.iter().any(|c| c.auto) {
-                    continue; // skip the huge list of auto-translations
-                }
                 if let Some(vtt) = list.as_array().and_then(|a| a.iter().find(|x| s(x, "/ext").as_deref() == Some("vtt"))) {
                     info.captions.push(CaptionTrack {
                         lang: code.clone(),
                         name: s(vtt, "/name").unwrap_or(code.clone()),
                         url: s(vtt, "/url").unwrap_or_default(),
-                        auto,
                     });
                 }
             }
@@ -731,6 +777,15 @@ pub fn fmt_class(f: &StreamFormat) -> u32 {
     quality_class(f.width, f.height)
 }
 
+/// Whether a codecs string (one codec or an HLS `CODECS` list) is HDR video: VP9
+/// profile 2 or 10-bit AV1. The software render path converts them to RGB without
+/// tone mapping (washed out, and the 10-bit conversion costs more CPU), so SDR wins.
+pub fn is_hdr_codecs(codecs: &str) -> bool {
+    codecs.to_lowercase().split(',').map(str::trim).any(|c| {
+        c.starts_with("vp9.2") || c.starts_with("vp09.02") || (c.starts_with("av01") && c.split('.').nth(3) == Some("10"))
+    })
+}
+
 pub fn pick_formats<'a>(
     info: &'a StreamInfo,
     max_height: u32,
@@ -747,6 +802,7 @@ pub fn pick_formats<'a>(
             _ => 0,
         }
     };
+    let sdr = |f: &StreamFormat| -> u8 { (!is_hdr_codecs(&f.codecs)) as u8 };
     let st = crate::store::settings_snapshot();
     // "Enhanced bitrate": the highest-bitrate stream at the chosen resolution, whatever its codec
     let enhanced = st.enhanced_bitrate;
@@ -754,7 +810,7 @@ pub fn pick_formats<'a>(
         .video
         .iter()
         .filter(|f| max_height == 0 || fmt_class(f) <= max_height)
-        .max_by_key(|f| if enhanced { (fmt_class(f), f.fps, f.bitrate as u32 / 1000, codec_rank(f)) } else { (fmt_class(f), f.fps, codec_rank(f), f.bitrate as u32 / 1000) })
+        .max_by_key(|f| if enhanced { (fmt_class(f), sdr(f), f.fps, f.bitrate as u32 / 1000, codec_rank(f)) } else { (fmt_class(f), sdr(f), f.fps, codec_rank(f), f.bitrate as u32 / 1000) })
         .or_else(|| info.video.iter().min_by_key(|f| fmt_class(f)));
     let audio = {
         let mut cands: Vec<&StreamFormat> = info.audio.iter().collect();
@@ -763,11 +819,6 @@ pub fn pick_formats<'a>(
             if !l.is_empty() {
                 cands = l;
             }
-        } else if !st.original_audio
-            && cands.iter().any(|a| a.audio_language.as_deref().map(|l| l.starts_with(&st.language)).unwrap_or(false))
-        {
-            // dubbed track in the interface language when the original isn't forced
-            cands.retain(|a| a.audio_language.as_deref().map(|l| l.starts_with(&st.language)).unwrap_or(false));
         } else {
             let d: Vec<&StreamFormat> = cands.iter().copied().filter(|a| a.audio_default).collect();
             if !d.is_empty() {
@@ -800,6 +851,47 @@ pub fn mpv_source(video: Option<&StreamFormat>, audio: Option<&StreamFormat>, du
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hdr_codecs() {
+        // yt-dlp names, Innertube/HLS names and HLS lists with audio
+        for hdr in ["vp9.2", "vp09.02.51.10.01.09.18.09.00", "av01.0.08M.10.0.110.09.18.09.0", "vp09.02.40.10.01.09.18.09.00,mp4a.40.2"] {
+            assert!(is_hdr_codecs(hdr), "{hdr}");
+        }
+        for sdr in ["vp9", "vp09.00.40.08", "av01.0.08M.08", "avc1.640028", "avc1.4D401F,mp4a.40.2", ""] {
+            assert!(!is_hdr_codecs(sdr), "{sdr}");
+        }
+    }
+
+    #[test]
+    fn parse_hls_master_extracts_variants_and_marks_original_audio() {
+        let master = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a1\",NAME=\"English\",DEFAULT=YES,URI=\"https://cdn.test/en.m3u8\"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a1\",NAME=\"Spanish (original)\",DEFAULT=NO,URI=\"https://cdn.test/es.m3u8\"
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=1500000,BANDWIDTH=1800000,RESOLUTION=1280x720,FRAME-RATE=30.000,CODECS=\"avc1.4d401f\",AUDIO=\"a1\"
+https://cdn.test/720-low.m3u8
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=2100000,BANDWIDTH=2600000,RESOLUTION=1280x720,FRAME-RATE=30.000,CODECS=\"av01.0.05M.08\",AUDIO=\"a1\"
+https://cdn.test/720-hi.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=5200000,RESOLUTION=1920x1080,FRAME-RATE=60.000,CODECS=\"av01.0.08M.08\",AUDIO=\"a1\"
+https://cdn.test/1080p60.m3u8
+";
+        let (video, audio) = parse_hls_master(master);
+        assert_eq!(video.len(), 2);
+        let v720 = video.iter().find(|v| v.height == 720).unwrap();
+        assert_eq!(v720.url, "https://cdn.test/720-hi.m3u8");
+        assert_eq!(v720.bitrate, 2_600_000);
+        assert_eq!(v720.codecs, "av01.0.05M.08");
+        let v1080 = video.iter().find(|v| v.height == 1080).unwrap();
+        assert_eq!(v1080.fps, 60);
+
+        assert_eq!(audio.len(), 2);
+        let orig = audio.iter().find(|a| a.audio_default).unwrap();
+        assert_eq!(orig.audio_language.as_deref(), Some("Spanish (original)"));
+        let info = StreamInfo { audio, hls_only: true, ..Default::default() };
+        assert_eq!(hls_audio_choice(&info, None).as_deref(), Some("Spanish (original)"));
+    }
+
     #[test]
     #[ignore]
     fn live_streams() {
@@ -811,7 +903,7 @@ mod tests {
         println!("heights: {:?}", s.video.iter().map(|v| v.height).collect::<Vec<_>>());
         println!("{} via {} v={} a={} subs={} sb={:?}", s.title, s.source, s.video.len(), s.audio.len(), s.captions.len(), s.storyboard);
         let (v, a) = pick_formats(&s, 1080, "vp9", None);
-        println!("{:?} {:?}", v.map(|v| (&v.quality_label, &v.codecs)), a.map(|a| &a.codecs));
+        println!("{:?} {:?}", v.map(|v| (v.height, &v.codecs)), a.map(|a| &a.codecs));
         // HLS sources carry their audio in the manifest
         assert!(v.is_some() && (a.is_some() || s.hls_only));
     }

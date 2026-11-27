@@ -84,7 +84,6 @@ pub struct WatchInfo {
     /// "Most replayed" graph: (start s, duration s, intensity 0..1)
     pub heatmap: Vec<(f64, f64, f32)>,
     pub related: Vec<Item>,
-    pub related_continuation: Option<String>,
     pub comments_token: Option<String>,
     /// "Top" / "Newest" comment sort tokens (from the comments panel header)
     pub comments_sort: (Option<String>, Option<String>),
@@ -166,7 +165,6 @@ pub struct StreamFormat {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
-    pub quality_label: String,
     pub audio_language: Option<String>,
     pub audio_default: bool,
     pub content_length: Option<u64>,
@@ -179,7 +177,6 @@ pub struct CaptionTrack {
     pub lang: String,
     pub name: String,
     pub url: String,
-    pub auto: bool,
 }
 
 #[derive(Clone, Debug, Default)]

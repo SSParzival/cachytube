@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Cachytube
+GenericName=YouTube client
+Comment=YouTube without ads or a browser
+Exec=cachytube %u
+Icon=cachytube
+Terminal=false
+Categories=AudioVideo;Video;Player;
+Keywords=youtube;video;player;
+MimeType=x-scheme-handler/streamtube;
+StartupWMClass=cachytube

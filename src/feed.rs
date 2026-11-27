@@ -6,14 +6,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub const VIDEOS_TAB: &str = "EgZ2aWRlb3PyBgQKAjoA";
-pub const SHORTS_TAB: &str = "EgZzaG9ydHPyBgUKA5oBAA==";
 pub const LIVE_TAB: &str = "EgdzdHJlYW1z8gYECgJ6AA==";
 
 pub fn cached_feed(channel_filter: Option<&[String]>) -> (Vec<VideoItem>, Option<i64>) {
     let subs = store::subscriptions();
     let mut all = Vec::new();
     let mut oldest: Option<i64> = None;
-    for s in subs {
+    for s in subs.iter() {
         if let Some(f) = channel_filter {
             if !f.contains(&s.channel_id) {
                 continue;
@@ -28,13 +27,14 @@ pub fn cached_feed(channel_filter: Option<&[String]>) -> (Vec<VideoItem>, Option
     (all, oldest)
 }
 
+/// Newest first, live streams above everything; drops repeats.
 pub fn sort_feed(v: &mut Vec<VideoItem>) {
-    v.sort_by(|a, b| b.published_ts.unwrap_or(0).cmp(&a.published_ts.unwrap_or(0)));
+    v.sort_by_key(|x| std::cmp::Reverse(if x.is_live { i64::MAX } else { x.published_ts.unwrap_or(0) }));
     let mut seen = std::collections::HashSet::new();
     v.retain(|x| seen.insert(x.id.clone()));
 }
 
-fn fetch_channel(sub: &Subscription, full: bool, shorts: bool, live: bool) -> Option<Vec<VideoItem>> {
+fn fetch_channel(sub: &Subscription, full: bool, live: bool) -> Option<Vec<VideoItem>> {
     let mut out: Vec<VideoItem> = Vec::new();
     let mut ok = false;
     if full {
@@ -50,19 +50,15 @@ fn fetch_channel(sub: &Subscription, full: bool, shorts: bool, live: bool) -> Op
                 Item::Video(v) => Some(v),
                 _ => None,
             }));
-            for (tab, flag) in [(SHORTS_TAB, shorts), (LIVE_TAB, live)] {
-                if flag {
-                    if let Ok(t) = innertube::channel(&sub.channel_id, Some(tab)) {
+            {
+                if live {
+                    if let Ok(t) = innertube::channel(&sub.channel_id, Some(LIVE_TAB)) {
                         out.extend(t.page.items.into_iter().filter_map(|i| match i {
                             Item::Video(mut v) => {
                                 if v.channel_name.is_empty() {
                                     v.channel_name = sub.name.clone();
                                 }
                                 v.channel_id.get_or_insert(sub.channel_id.clone());
-                                // shorts lack dates; place them by fetch time ordering
-                                if v.published_ts.is_none() {
-                                    v.published_ts = Some(crate::api::json::now() - 7 * 86400);
-                                }
                                 Some(v)
                             }
                             _ => None,
@@ -76,9 +72,7 @@ fn fetch_channel(sub: &Subscription, full: bool, shorts: bool, live: bool) -> Op
         if let Ok((_, vids)) = services::channel_rss(&sub.channel_id) {
             ok = true;
             out = vids;
-            if !shorts {
-                out.retain(|v| !v.is_short);
-            }
+            out.retain(|v| !v.is_short);
         }
     }
     if !ok {
@@ -100,10 +94,11 @@ fn fetch_channel(sub: &Subscription, full: bool, shorts: bool, live: bool) -> Op
 pub fn refresh(channel_filter: Option<Vec<String>>, progress: impl Fn(usize, usize) + Send + Sync + 'static) -> (Vec<VideoItem>, usize) {
     let s = store::settings_snapshot();
     let full = s.feed_source != "rss";
-    let (shorts, live) = (s.feed_include_shorts && !s.hide_shorts, s.feed_include_live);
+    let live = s.feed_include_live;
     let subs: Vec<Subscription> = store::subscriptions()
-        .into_iter()
+        .iter()
         .filter(|x| channel_filter.as_ref().map(|f| f.contains(&x.channel_id)).unwrap_or(true))
+        .cloned()
         .collect();
     let total = subs.len();
     let subs = Arc::new(subs);
@@ -119,7 +114,7 @@ pub fn refresh(channel_filter: Option<Vec<String>>, progress: impl Fn(usize, usi
             loop {
                 let i = next.fetch_add(1, Ordering::SeqCst);
                 let Some(sub) = subs.get(i) else { break };
-                match fetch_channel(sub, full, shorts, live) {
+                match fetch_channel(sub, full, live) {
                     Some(v) => store::feed_cache_put(&sub.channel_id, &v),
                     None => {
                         failed.fetch_add(1, Ordering::SeqCst);
@@ -136,4 +131,38 @@ pub fn refresh(channel_filter: Option<Vec<String>>, progress: impl Fn(usize, usi
     let filter = channel_filter.as_deref();
     let (feed, _) = cached_feed(filter);
     (feed, failed.load(Ordering::SeqCst))
+}
+
+/// The signed-in account's feed as last shown, so the page has it before the network answers.
+pub fn cached_account_feed() -> (Vec<VideoItem>, Option<i64>) {
+    store::kv_get("account_feed")
+        .and_then(|s| serde_json::from_str::<(i64, Vec<VideoItem>)>(&s).ok())
+        .map(|(at, v)| (v, Some(at)))
+        .unwrap_or_default()
+}
+
+pub fn save_account_feed(v: &[VideoItem]) {
+    let keep = &v[..v.len().min(150)];
+    if let Ok(s) = serde_json::to_string(&(crate::api::json::now(), keep)) {
+        store::kv_set("account_feed", &s);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sort_feed;
+    use crate::api::types::VideoItem;
+
+    fn v(id: &str, ts: Option<i64>, live: bool) -> VideoItem {
+        VideoItem { id: id.into(), published_ts: ts, is_live: live, ..Default::default() }
+    }
+
+    #[test]
+    fn newest_first_with_live_on_top() {
+        // the TV feed comes in "relevance" order: an 11-day-old video before one from 27 minutes ago
+        let mut f = vec![v("old", Some(100), false), v("new", Some(900), false), v("live", None, true), v("mid", Some(500), false), v("new", Some(900), false), v("undated", None, false)];
+        sort_feed(&mut f);
+        let ids: Vec<&str> = f.iter().map(|x| x.id.as_str()).collect();
+        assert_eq!(ids, ["live", "new", "mid", "old", "undated"]);
+    }
 }

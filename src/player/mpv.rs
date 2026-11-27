@@ -61,8 +61,7 @@ struct Fns {
     initialize: unsafe extern "C" fn(*mut mpv_handle) -> c_int,
     terminate_destroy: unsafe extern "C" fn(*mut mpv_handle),
     set_option_string: unsafe extern "C" fn(*mut mpv_handle, *const c_char, *const c_char) -> c_int,
-    set_property_string: unsafe extern "C" fn(*mut mpv_handle, *const c_char, *const c_char) -> c_int,
-    set_property: unsafe extern "C" fn(*mut mpv_handle, *const c_char, c_int, *mut c_void) -> c_int,
+    set_property_async: unsafe extern "C" fn(*mut mpv_handle, u64, *const c_char, c_int, *mut c_void) -> c_int,
     get_property: unsafe extern "C" fn(*mut mpv_handle, *const c_char, c_int, *mut c_void) -> c_int,
     command: unsafe extern "C" fn(*mut mpv_handle, *mut *const c_char) -> c_int,
     command_async: unsafe extern "C" fn(*mut mpv_handle, u64, *mut *const c_char) -> c_int,
@@ -125,8 +124,7 @@ fn lib() -> Result<&'static (Library, Fns)> {
                         initialize: sym!("mpv_initialize"),
                         terminate_destroy: sym!("mpv_terminate_destroy"),
                         set_option_string: sym!("mpv_set_option_string"),
-                        set_property_string: sym!("mpv_set_property_string"),
-                        set_property: sym!("mpv_set_property"),
+                        set_property_async: sym!("mpv_set_property_async"),
                         get_property: sym!("mpv_get_property"),
                         command: sym!("mpv_command"),
                         command_async: sym!("mpv_command_async"),
@@ -249,6 +247,8 @@ struct RenderShared {
     serial: AtomicU64,
     stop: AtomicBool,
     force: AtomicBool,
+    /// free the render buffer (the player is parked; it is rebuilt on the next frame)
+    release: AtomicBool,
 }
 
 pub struct Mpv {
@@ -264,9 +264,6 @@ unsafe extern "C" fn on_render_update(ctx: *mut c_void) {
     shared.cv.notify_one();
 }
 
-#[repr(C, align(64))]
-#[derive(Clone, Copy)]
-struct Block([u8; 64]);
 
 impl Mpv {
     /// Creates a player. `events` receives property changes and frame notifications.
@@ -299,6 +296,7 @@ impl Mpv {
                 serial: AtomicU64::new(0),
                 stop: AtomicBool::new(false),
                 force: AtomicBool::new(false),
+                release: AtomicBool::new(false),
             });
             // render context
             let api = CString::new("sw")?;
@@ -375,9 +373,10 @@ impl Mpv {
             let t2 = std::thread::Builder::new().name("mpv-render".into()).spawn(move || {
                 let rc_ptr = rc_ptr;
                 let (_, f) = lib().unwrap();
-                let mut buf: Vec<Block> = Vec::new();
-                let mut last_size = (0u32, 0u32);
-                let fmt = CString::new("bgr0").unwrap();
+                // mpv draws straight into the frame handed to the UI: "bgra" comes out with
+                // opaque alpha, so no second pass over a multi-megabyte frame is needed. A
+                // libmpv that refuses it gets "bgr0", whose padding byte is set here.
+                let mut fmt = c"bgra";
                 loop {
                     {
                         let mut w = r.wake.lock();
@@ -389,24 +388,25 @@ impl Mpv {
                     if r.stop.load(Ordering::Relaxed) {
                         break;
                     }
+                    if r.release.swap(false, Ordering::Relaxed) {
+                        *r.frame.lock() = None;
+                    }
                     let flags = (f.rc_update)(rc_ptr.0);
                     let forced = r.force.swap(false, Ordering::Relaxed);
                     if flags & RENDER_UPDATE_FRAME == 0 && !forced {
                         continue;
                     }
                     let (tw, th) = *r.target.lock();
+                    // 16-pixel rows keep the stride a multiple of 64 bytes
                     let w = ((tw.max(16) + 15) / 16) * 16;
                     let h = th.max(16);
                     let stride = w as usize * 4;
                     let bytes = stride * h as usize;
-                    let blocks = bytes.div_ceil(64);
-                    if (w, h) != last_size {
-                        // a new size reinterprets the old pixels at a different stride, which
-                        // shows up as streaks until mpv has a frame to draw: start from black
-                        last_size = (w, h);
-                        buf.clear();
-                        buf.resize(blocks, Block([0; 64]));
-                    }
+                    // a frame the UI never picked up gives its buffer back; mpv writes every
+                    // byte (picture and bars), so a fresh one is never zero-filled first
+                    let mut data = r.frame.lock().take().map(|f| f.data).filter(|d| d.capacity() >= bytes).unwrap_or_default();
+                    data.clear();
+                    data.reserve_exact(bytes);
                     let mut size = [w as c_int, h as c_int];
                     let mut stride_v: usize = stride;
                     let mut no_block: c_int = 0;
@@ -414,7 +414,7 @@ impl Mpv {
                         mpv_render_param { kind: RP_SW_SIZE, data: size.as_mut_ptr() as *mut c_void },
                         mpv_render_param { kind: RP_SW_FORMAT, data: fmt.as_ptr() as *mut c_void },
                         mpv_render_param { kind: RP_SW_STRIDE, data: &mut stride_v as *mut usize as *mut c_void },
-                        mpv_render_param { kind: RP_SW_POINTER, data: buf.as_mut_ptr() as *mut c_void },
+                        mpv_render_param { kind: RP_SW_POINTER, data: data.as_mut_ptr() as *mut c_void },
                         mpv_render_param { kind: RP_BLOCK_FOR_TARGET_TIME, data: &mut no_block as *mut c_int as *mut c_void },
                         mpv_render_param { kind: 0, data: std::ptr::null_mut() },
                     ];
@@ -423,15 +423,21 @@ impl Mpv {
                     crate::perf::add(&crate::perf::MPV_RENDER_US, t0.elapsed().as_micros() as u64);
                     crate::perf::add(&crate::perf::MPV_FRAMES, 1);
                     if rc < 0 {
+                        if fmt == c"bgra" {
+                            fmt = c"bgr0";
+                            r.force.store(true, Ordering::Relaxed);
+                            *r.wake.lock() = true;
+                        }
                         continue;
                     }
-                    // one pass: copy each pixel out with its padding byte set to opaque
-                    // (the buffer is 64-byte aligned, so reading it as u32 is fine)
-                    let src = std::slice::from_raw_parts(buf.as_ptr() as *const u32, bytes / 4);
-                    let opaque = u32::from_ne_bytes([0, 0, 0, 0xFF]);
-                    let mut data = vec![0u8; bytes];
-                    for (d, s) in data.chunks_exact_mut(4).zip(src) {
-                        d.copy_from_slice(&(s | opaque).to_ne_bytes());
+                    // SAFETY: mpv wrote all `bytes` bytes (h rows of `stride` bytes)
+                    data.set_len(bytes);
+                    if fmt == c"bgr0" {
+                        let opaque = u32::from_ne_bytes([0, 0, 0, 0xFF]);
+                        for px in data.chunks_exact_mut(4) {
+                            let v = u32::from_ne_bytes([px[0], px[1], px[2], px[3]]) | opaque;
+                            px.copy_from_slice(&v.to_ne_bytes());
+                        }
                     }
                     let serial = r.serial.fetch_add(1, Ordering::Relaxed) + 1;
                     *r.frame.lock() = Some(VideoFrame { width: w, height: h, data, serial });
@@ -463,6 +469,14 @@ impl Mpv {
         self.render.cv.notify_one();
     }
 
+    /// Frees the frame-sized render buffer of a player that stopped drawing.
+    pub fn release_render_buffer(&self) {
+        self.render.release.store(true, Ordering::Relaxed);
+        let mut w = self.render.wake.lock();
+        *w = true;
+        self.render.cv.notify_one();
+    }
+
     pub fn take_frame(&self) -> Option<VideoFrame> {
         self.render.frame.lock().take()
     }
@@ -485,12 +499,15 @@ impl Mpv {
         if rc < 0 { Err(anyhow!("mpv command {:?}: {}", args.first(), err_str(rc))) } else { Ok(()) }
     }
 
+    // async like `command` (mpv copies the value before returning): the UI thread never
+    // waits on mpv's core lock while it opens, seeks or tears down a stream
     pub fn set(&self, name: &str, value: &str) {
         if let Ok((_, f)) = lib() {
             let n = CString::new(name).unwrap_or_default();
             let v = CString::new(value).unwrap_or_default();
+            let mut p: *const c_char = v.as_ptr();
             unsafe {
-                (f.set_property_string)(self.h.0, n.as_ptr(), v.as_ptr());
+                (f.set_property_async)(self.h.0, 0, n.as_ptr(), MPV_FORMAT_STRING, &mut p as *mut *const c_char as *mut c_void);
             }
         }
     }
@@ -499,7 +516,7 @@ impl Mpv {
         if let Ok((_, f)) = lib() {
             let n = CString::new(name).unwrap_or_default();
             unsafe {
-                (f.set_property)(self.h.0, n.as_ptr(), MPV_FORMAT_DOUBLE, &mut value as *mut f64 as *mut c_void);
+                (f.set_property_async)(self.h.0, 0, n.as_ptr(), MPV_FORMAT_DOUBLE, &mut value as *mut f64 as *mut c_void);
             }
         }
     }
@@ -509,7 +526,7 @@ impl Mpv {
             let n = CString::new(name).unwrap_or_default();
             let mut v: c_int = value as c_int;
             unsafe {
-                (f.set_property)(self.h.0, n.as_ptr(), MPV_FORMAT_FLAG, &mut v as *mut c_int as *mut c_void);
+                (f.set_property_async)(self.h.0, 0, n.as_ptr(), MPV_FORMAT_FLAG, &mut v as *mut c_int as *mut c_void);
             }
         }
     }

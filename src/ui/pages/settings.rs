@@ -37,7 +37,7 @@ const SECTIONS: &[(Section, &str, &str)] = &[
 
 pub struct SettingsPage {
     section: Section,
-    scroll: ScrollHandle,
+    scroll: PageScrollHandle,
     inputs: Vec<(&'static str, Entity<InputState>)>,
     keyword: Entity<InputState>,
     ytdlp_version: Option<String>,
@@ -119,7 +119,7 @@ impl SettingsPage {
         }));
         let mut page = Self {
             section: Section::General,
-            scroll: ScrollHandle::new(),
+            scroll: PageScrollHandle::default(),
             inputs,
             keyword,
             ytdlp_version: None,
@@ -197,7 +197,7 @@ fn after_change(_id: &str, window: &mut Window, cx: &mut App) {
 
 fn card(cx: &App) -> Div {
     let p = pal(cx);
-    div().flex().flex_col().rounded_xl().bg(p.surface).px_5().py_2()
+    div().flex().flex_col().rounded_sm().border_1().border_color(p.border).bg(p.surface2).px_5().py_2()
 }
 
 thread_local! {
@@ -240,12 +240,10 @@ fn caption_preview(s: &Settings) -> AnyElement {
         .items_end()
         .justify_center()
         .pb_3()
-        .rounded_lg()
-        .bg(gpui_kit::linear_gradient(
-            135.,
-            gpui_kit::linear_color_stop(rgb_to(0x5A7FA8), 0.),
-            gpui_kit::linear_color_stop(rgb_to(0x2E4A3A), 1.),
-        ))
+        .rounded_sm()
+        .border_1()
+        .border_color(rgb_to(0x2b1f33))
+        .bg(rgb_to(0x141414))
         .child(text)
         .into_any_element()
 }
@@ -325,12 +323,14 @@ fn switch(id: &'static str, on: bool, set: fn(&mut Settings, bool), cx: &App) ->
         .id(id)
         .flex_none()
         .relative()
-        .w(px(40.))
-        .h(px(22.))
-        .rounded_full()
+        .w(px(38.))
+        .h(px(20.))
+        .rounded_sm()
+        .border_1()
+        .border_color(if on { p.accent } else { p.border })
         .cursor_pointer()
-        .bg(if on { p.accent } else { p.hover })
-        .child(div().absolute().top(px(3.)).left(if on { px(21.) } else { px(3.) }).size(px(16.)).rounded_full().bg(white()))
+        .bg(if on { p.accent } else { p.chip })
+        .child(div().absolute().top(px(2.)).left(if on { px(20.) } else { px(2.) }).size(px(14.)).rounded_sm().bg(if on { white() } else { p.text2 }))
         .on_click(move |_, window, cx| {
             store::update_settings(|s| set(s, !on));
             after_change(id, window, cx);
@@ -340,7 +340,7 @@ fn switch(id: &'static str, on: bool, set: fn(&mut Settings, bool), cx: &App) ->
 /// Inline segmented control, for settings with a few (3 or fewer) options.
 fn segmented<T: PartialEq + Clone + 'static>(id: &'static str, options: &[(T, &str)], cur: T, set: fn(&mut Settings, T), cx: &App) -> Div {
     let p = pal(cx);
-    let mut d = div().flex().flex_none().p(px(3.)).gap(px(2.)).rounded_lg().bg(p.chip);
+    let mut d = div().flex().flex_none().p(px(3.)).gap(px(2.)).rounded_sm().bg(p.chip);
     for (i, (v, label)) in options.iter().enumerate() {
         let v2 = v.clone();
         let active = *v == cur;
@@ -351,7 +351,7 @@ fn segmented<T: PartialEq + Clone + 'static>(id: &'static str, options: &[(T, &s
                 .h(px(28.))
                 .flex()
                 .items_center()
-                .rounded_md()
+                .rounded_sm()
                 .cursor_pointer()
                 .text_sm()
                 .when(active, |d| d.bg(p.accent).text_color(white()).font_weight(FontWeight::MEDIUM))
@@ -370,22 +370,21 @@ fn segmented<T: PartialEq + Clone + 'static>(id: &'static str, options: &[(T, &s
 fn accent_swatches(cur: u32, cx: &App) -> Div {
     let p = pal(cx);
     let mut d = div().flex().flex_none().items_center().gap_2();
-    for (c, name) in [(0xff0033u32, "Red"), (0xf0307e, "Pink"), (0xab47bc, "Purple"), (0x3ea6ff, "Blue"), (0x00bfa5, "Teal"), (0x2ba640, "Green"), (0xffa000, "Amber")] {
+    for (c, name) in [(0xd60270u32, "Magenta"), (0x9b4f96, "Lavender"), (0x3a6fe0, "Royal"), (0xff0033, "Red")] {
         let active = c == cur;
         d = d.child(
             div()
                 .id(SharedString::from(format!("accent-{name}")))
                 .size(px(28.))
-                .rounded_full()
+                .rounded_sm()
                 .p(px(3.))
                 .border_2()
                 .border_color(if active { p.text } else { hsla(0., 0., 0., 0.) })
                 .cursor_pointer()
-                .child(div().size_full().rounded_full().bg(rgb(c)).flex().items_center().justify_center().when(active, |d| d.child(icon("check").size_3().text_color(white()))))
+                .child(div().size_full().rounded_sm().bg(rgb(c)).flex().items_center().justify_center().when(active, |d| d.child(icon("check").size_3().text_color(white()))))
                 .on_click(move |_, window, cx| {
                     store::update_settings(|s| s.accent = c);
                     after_change("accent", window, cx);
-                    crate::ui::app_icon::apply(cx);
                 }),
         );
     }
@@ -394,7 +393,7 @@ fn accent_swatches(cur: u32, cx: &App) -> Div {
 
 fn text_field(st: &Entity<InputState>, w: f32, cx: &App) -> impl IntoElement {
     let p = pal(cx);
-    div().w(px(w)).px_3().py_1().rounded_lg().border_1().border_color(p.border).bg(p.bg).child(Input::new(st).appearance(false))
+    div().w(px(w)).px_3().py_1().rounded_sm().border_1().border_color(p.border).bg(p.bg).child(Input::new(st).appearance(false))
 }
 
 impl SettingsPage {
@@ -421,7 +420,7 @@ impl SettingsPage {
                 .gap_2()
                 .px_3()
                 .h_9()
-                .rounded_lg()
+                .rounded_sm()
                 .border_1()
                 .border_color(if open { p.accent } else { p.border })
                 .bg(p.bg)
@@ -445,11 +444,10 @@ impl SettingsPage {
                 .max_h(px(340f32.min(f32::from(cx.global::<crate::ui::app::UiState>().viewport.height) * 0.5 - 48.).max(120.)))
                 .overflow_y_scroll()
                 .py_1()
-                .rounded_lg()
+                .rounded_sm()
                 .bg(p.surface2)
                 .border_1()
                 .border_color(p.border)
-                .shadow_lg()
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                     this.open_dd = None;
                     this.dd_closed_at = std::time::Instant::now();
@@ -481,11 +479,6 @@ impl SettingsPage {
                         })),
                 );
             }
-            let list = list.with_animation(
-                SharedString::from(format!("{id}-in")),
-                Animation::new(std::time::Duration::from_millis(140)).with_easing(ease_out_quint()),
-                |d, t| d.opacity(t).mt(px((1. - t) * -6.)),
-            );
             // Anchored at the button: the list opens below it, or above it when
             // the window has no room below. The 40px top padding is the button's
             // height, so in either case the list sits just beside the button.
@@ -511,27 +504,17 @@ impl SettingsPage {
         let p = pal(cx);
         let note = QUERY.with(|q| q.borrow().is_empty()).then(|| {
             div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .mb_1()
-                .px_4()
-                .py_3()
-                .rounded_lg()
-                .bg(p.accent.opacity(0.12))
-                .child(icon("sparkles").size_5().text_color(p.accent))
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(p.text)
-                        .child("These are built into Stream Tube, so they work without YouTube Premium and without signing in."),
-                )
+                .py_2()
+                .border_b_1()
+                .border_color(p.border)
+                .text_xs()
+                .text_color(p.text2)
+                .child("Built-in playback features — no YouTube Premium or sign-in required.")
         });
         card(cx)
             .children(note)
             .child(row("Background play", "Keep playing when the window is minimized (off: pause, resume on restore)", switch("bgp", s.background_play, |s, v| s.background_play = v, cx), cx))
             .child(row("Most replayed graph", "Heat line above the seek bar", switch("heat", s.show_heatmap, |s, v| s.show_heatmap = v, cx), cx))
-            .child(row("Jump ahead", "Button to skip to the most replayed part", switch("jump", s.jump_ahead, |s, v| s.jump_ahead = v, cx), cx))
             .child(row("Enhanced bitrate", "Picks the highest-bitrate stream YouTube offers for the chosen quality", switch("ebr", s.enhanced_bitrate, |s, v| s.enhanced_bitrate = v, cx), cx))
             .child(row("Ambient mode", "Soft glow of the video's colors around the player", switch("amb", s.ambient_mode, |s, v| s.ambient_mode = v, cx), cx))
             .child(row(
@@ -540,14 +523,11 @@ impl SettingsPage {
                 switch("ann", s.annotations, |s, v| s.annotations = v, cx),
                 cx,
             ))
-            .child(row("Force original audio", "Play the original language instead of auto-dubbed tracks", switch("orig", s.original_audio, |s, v| s.original_audio = v, cx), cx))
     }
 
     fn tweaks(&self, cx: &mut Context<Self>) -> Div {
         let s = store::settings_snapshot();
         card(cx)
-            .child(row("Shorts: play next automatically", "Move to the next Short when one ends", switch("sha", s.shorts_autoadvance, |s, v| s.shorts_autoadvance = v, cx), cx))
-            .child(row("Open Shorts in the regular player", "", switch("shp", s.shorts_in_player, |s, v| s.shorts_in_player = v, cx), cx))
             .child(row("Remember last quality", "Use the quality you picked last as the default", switch("rq", s.remember_quality, |s, v| s.remember_quality = v, cx), cx))
             .child(row("Double-click for fullscreen", "", switch("dcf", s.double_click_fullscreen, |s, v| s.double_click_fullscreen = v, cx), cx))
             .child(row("Exit fullscreen when a video ends", "", switch("efe", s.exit_fullscreen_at_end, |s, v| s.exit_fullscreen_at_end = v, cx), cx))
@@ -585,7 +565,6 @@ impl SettingsPage {
             })
             .child(row("Theme", "", self.choice("theme", &[("dark".to_string(), "Dark"), ("light".to_string(), "Light"), ("system".to_string(), "System")], s.theme.clone(), |s, v| s.theme = v, cx), cx))
             .child(row("Accent color", "Switches, highlights, progress and the seek bar", accent_swatches(s.accent, cx), cx))
-            .child(row("Start page", "", self.choice("start", &[("home".to_string(), "Home"), ("subscriptions".to_string(), "Subscriptions"), ("history".to_string(), "History")], s.start_page.clone(), |s, v| s.start_page = v, cx), cx))
             .child(row("Interface size", "", self.choice("scale", &[(0.9f32, "90%"), (1.0, "100%"), (1.1, "110%"), (1.25, "125%")], s.ui_scale, |s, v| s.ui_scale = v, cx), cx))
             .child(row(
                 "Always show scrollbars",
@@ -595,9 +574,8 @@ impl SettingsPage {
             ))
             .child(row("Density", "", self.choice("density", &[("compact".to_string(), "Compact"), ("default".to_string(), "Default"), ("comfortable".to_string(), "Comfortable")], s.density.clone(), |s, v| s.density = v, cx), cx))
             .child(row("Thumbnail corners", "", self.choice("radius", &[(0.0f32, "Square"), (6.0, "Small"), (12.0, "Rounded"), (18.0, "Large")], s.thumb_radius, |s, v| s.thumb_radius = v, cx), cx))
-            .child(row("Grid columns", "", self.choice("cols", &[(0u32, "Auto"), (3, "3"), (4, "4"), (5, "5"), (6, "6")], s.grid_columns, |s, v| s.grid_columns = v, cx), cx))
-            .child(row("Play videos on hover", "Muted preview when the pointer rests on a thumbnail", switch("hovp", s.hover_preview, |s, v| s.hover_preview = v, cx), cx))
-            .child(row("Region", "Trending, Explore and search results", self.dropdown("dd-region", crate::locale::REGIONS, s.region.clone(), |s, v| s.region = v, cx), cx))
+            .child(row("Grid columns", "", self.choice("cols", &[(0u32, "Auto"), (3, "3"), (4, "4"), (5, "5"), (6, "6"), (8, "8")], s.grid_columns, |s, v| s.grid_columns = v, cx), cx))
+            .child(row("Region", "Search results and the Home feed without subscriptions", self.dropdown("dd-region", crate::locale::REGIONS, s.region.clone(), |s, v| s.region = v, cx), cx))
             .child(row("Language", "Titles, dates and YouTube's text", self.dropdown("dd-lang", crate::locale::LANGUAGES, s.language.clone(), |s, v| s.language = v, cx), cx))
     }
 
@@ -613,7 +591,6 @@ impl SettingsPage {
             .child(row("Preferred codec", "", self.choice("codec", &[("vp9".to_string(), "VP9"), ("av1".to_string(), "AV1"), ("h264".to_string(), "H.264")], s.codec_pref.clone(), |s, v| s.codec_pref = v, cx), cx))
             .child(row("Default speed", "", self.choice("speed", &[(0.75f64, "0.75x"), (1.0, "1x"), (1.25, "1.25x"), (1.5, "1.5x"), (1.75, "1.75x"), (2.0, "2x")], s.default_speed, |s, v| s.default_speed = v, cx), cx))
             .child(row("Remember speed per channel", "", switch("rsp", s.remember_speed_per_channel, |s, v| s.remember_speed_per_channel = v, cx), cx))
-            .child(row("Autoplay next video", "", switch("autoplay", s.autoplay_next, |s, v| s.autoplay_next = v, cx), cx))
             .child(row("Resume where you left off", "", switch("resume", s.resume_playback, |s, v| s.resume_playback = v, cx), cx))
             .child(row("Loop videos by default", "", switch("loop", s.loop_video, |s, v| s.loop_video = v, cx), cx))
             .child(row("Audio only mode", "", switch("ao", s.audio_only, |s, v| s.audio_only = v, cx), cx))
@@ -687,7 +664,7 @@ impl SettingsPage {
                             .min_w_0()
                             .px_3()
                             .py_1()
-                            .rounded_lg()
+                            .rounded_sm()
                             .border_1()
                             .border_color(p.border)
                             .bg(p.bg)
@@ -719,7 +696,20 @@ impl SettingsPage {
                 .collect();
             let items = opts.iter().map(|(v, l)| (l.to_string(), String::new(), *v == cur, (cat.to_string(), v.clone()))).collect();
             let label = opts.iter().find(|(v, _)| *v == cur).map(|(_, l)| l.to_string()).unwrap_or_default();
-            let id: &'static str = Box::leak(format!("sbcat-{cat}").into_boxed_str());
+            let id: &'static str = match *cat {
+                "sponsor" => "sbcat-sponsor",
+                "selfpromo" => "sbcat-selfpromo",
+                "interaction" => "sbcat-interaction",
+                "intro" => "sbcat-intro",
+                "outro" => "sbcat-outro",
+                "preview" => "sbcat-preview",
+                "hook" => "sbcat-hook",
+                "music_offtopic" => "sbcat-music_offtopic",
+                "filler" => "sbcat-filler",
+                "poi_highlight" => "sbcat-poi_highlight",
+                "exclusive_access" => "sbcat-exclusive_access",
+                other => other,
+            };
             let ctl = self.select(id, label, 180., items, |s, (c, v): (String, String)| {
                 s.sb_actions.insert(c, v);
             }, cx);
@@ -758,11 +748,14 @@ impl SettingsPage {
                 .flex()
                 .flex_col()
                 .flex_1()
-                .gap_1()
-                .p_4()
-                .rounded_lg()
+                .gap_0p5()
+                .px_3()
+                .py_2()
+                .rounded_sm()
+                .border_1()
+                .border_color(p.border)
                 .bg(p.bg)
-                .child(div().text_xl().font_weight(FontWeight::BOLD).text_color(p.text).child(value))
+                .child(div().text_base().font_weight(FontWeight::BOLD).text_color(p.text).child(value))
                 .child(div().text_xs().text_color(p.text2).child(label.to_string()))
         };
         let body = match &self.sb_stats {
@@ -835,7 +828,7 @@ impl SettingsPage {
                     .gap_1()
                     .px_3()
                     .py_1()
-                    .rounded_full()
+                    .rounded_sm()
                     .bg(p.chip)
                     .text_sm()
                     .cursor_pointer()
@@ -871,17 +864,15 @@ impl SettingsPage {
             .gap_6()
             .child(
                 card(cx)
-                    .child(row("Hide Shorts", "", switch("hs", s.hide_shorts, |s, v| s.hide_shorts = v, cx), cx))
+                    .child(row("Hide live chat", "", switch("hchat", s.hide_chat, |s, v| s.hide_chat = v, cx), cx))
                     .child(row("Hide live streams", "", switch("hl", s.hide_live, |s, v| s.hide_live = v, cx), cx))
                     .child(row("Hide upcoming / premieres", "", switch("hu", s.hide_upcoming, |s, v| s.hide_upcoming = v, cx), cx))
                     .child(row("Hide comments", "", switch("hc", s.hide_comments, |s, v| s.hide_comments = v, cx), cx))
-                    .child(row("Hide related videos", "", switch("hr", s.hide_related, |s, v| s.hide_related = v, cx), cx))
                     .child(row("Hide description", "", switch("hd", s.hide_description, |s, v| s.hide_description = v, cx), cx))
                     .child(row("Hide view counts", "", switch("hv", s.hide_view_counts, |s, v| s.hide_view_counts = v, cx), cx))
                     .child(row("Hide channel avatars", "", switch("ha", s.hide_channel_avatars, |s, v| s.hide_channel_avatars = v, cx), cx))
                     .child(row("Hide chapters", "", switch("hch", s.hide_chapters, |s, v| s.hide_chapters = v, cx), cx))
-                    .child(row("Hide Explore / trending", "", switch("he", s.hide_explore, |s, v| s.hide_explore = v, cx), cx))
-                    .child(row("Hide watched videos in feeds", "", switch("hw2", s.hide_watched_in_feed, |s, v| s.hide_watched_in_feed = v, cx), cx)),
+                    .child(row("Hide completed videos in feeds", "Only hides videos watched to the end; partially watched videos stay in the feed", switch("hw2", s.hide_watched_in_feed, |s, v| s.hide_watched_in_feed = v, cx), cx)),
             )
             .child(
                 card(cx)
@@ -904,7 +895,6 @@ impl SettingsPage {
                 self.choice("fs", &[("full".to_string(), "Full"), ("rss".to_string(), "RSS")], s.feed_source.clone(), |s, v| s.feed_source = v, cx),
                 cx,
             ))
-            .child(row("Include Shorts in feed", "Extra request per channel", switch("fis", s.feed_include_shorts, |s, v| s.feed_include_shorts = v, cx), cx))
             .child(row("Include live streams in feed", "", switch("fil", s.feed_include_live, |s, v| s.feed_include_live = v, cx), cx))
     }
 
@@ -929,7 +919,7 @@ impl SettingsPage {
         card(cx)
             .child(row(
                 "Playback client",
-                "Which YouTube app Stream Tube presents itself as to get video streams. Try another one if videos stop playing or fail to load.",
+                "Which YouTube app Cachytube presents itself as to get video streams. Try another one if videos stop playing or fail to load.",
                 self.choice(
                     "sb2",
                     &[
@@ -947,20 +937,6 @@ impl SettingsPage {
                 ),
                 cx,
             ))
-            .when(cfg!(target_os = "linux"), |d| {
-                d.child(row(
-                    "Display server",
-                    "On Wayland desktops, X11 runs through XWayland. Choose X11 if the window doesn't appear. Takes effect after restart",
-                    self.choice(
-                        "display",
-                        &[("auto".to_string(), "Auto"), ("wayland".to_string(), "Wayland"), ("x11".to_string(), "X11")],
-                        s.display_server.clone(),
-                        |s, v| s.display_server = v,
-                        cx,
-                    ),
-                    cx,
-                ))
-            })
             .child(row(
                 "yt-dlp path",
                 &match &self.ytdlp_version {
@@ -1003,7 +979,7 @@ impl SettingsPage {
                 "yt-dlp",
                 &match &self.ytdlp_version {
                     Some(v) => format!("Installed ({v}). Downloads in every quality, with SponsorBlock chapters"),
-                    None => "Needed for downloads above 360p. Stream Tube can fetch it for you".into(),
+                    None => "Needed for downloads above 360p. Cachytube can fetch it for you".into(),
                 },
                 if let Some(f) = crate::downloads::ytdlp_fetch() {
                     fetch_progress("ytdlp-prog", f, cx)
@@ -1020,7 +996,7 @@ impl SettingsPage {
                 "FFmpeg",
                 match self.ffmpeg_found {
                     Some(true) => "Installed. Joins the video and audio of downloads above 360p",
-                    Some(false) => "Needed to join video and audio above 360p. Stream Tube can fetch it for you",
+                    Some(false) => "Needed to join video and audio above 360p. Cachytube can fetch it for you",
                     None => "",
                 },
                 if let Some(f) = crate::downloads::ffmpeg_fetch() {
@@ -1039,7 +1015,7 @@ impl SettingsPage {
     fn data(&self, cx: &mut Context<Self>) -> Div {
         let p = pal(cx);
         let n_subs = store::subscriptions().len();
-        let n_hist = store::progress_map().len();
+        let n_hist = store::history_count();
         let n_pl = store::playlists().len();
         div()
             .flex()
@@ -1050,7 +1026,7 @@ impl SettingsPage {
                 card(cx)
                     .child(row(
                         "Import",
-                        "Takeout, NewPipe, FreeTube, OPML or Stream Tube backup",
+                        "Takeout, NewPipe, FreeTube, OPML or Cachytube backup",
                         pill("imp", Some("upload"), "Choose file…", cx).on_click(|_, _, cx| {
                             let rx = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some("Import".into()) });
                             cx.spawn(async move |cx| {
@@ -1083,7 +1059,7 @@ impl SettingsPage {
         let s = store::settings_snapshot();
         let mpv = crate::player::mpv::available();
         card(cx)
-            .child(row("Stream Tube", &format!("Version {}", env!("CARGO_PKG_VERSION")), div(), cx))
+            .child(row("Cachytube", &format!("Version {}", env!("CARGO_PKG_VERSION")), div(), cx))
             .child(row("Video engine", if mpv { "libmpv" } else if cfg!(windows) { "libmpv-2.dll not found" } else { "libmpv not found (install the libmpv package)" }, div(), cx))
             .child(row("yt-dlp", self.ytdlp_version.as_deref().unwrap_or("not installed"), div(), cx))
             .child({
@@ -1158,7 +1134,7 @@ impl Render for SettingsPage {
                 .mb_3()
                 .px_3()
                 .h_9()
-                .rounded_full()
+                .rounded_sm()
                 .border_1()
                 .border_color(p.border)
                 .bg(p.bg)
@@ -1176,7 +1152,7 @@ impl Render for SettingsPage {
                     .gap_3()
                     .px_3()
                     .h_10()
-                    .rounded_lg()
+                    .rounded_sm()
                     .cursor_pointer()
                     .text_sm()
                     .text_color(p.text)

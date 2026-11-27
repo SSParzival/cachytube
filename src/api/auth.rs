@@ -228,8 +228,8 @@ fn fill_avatars(page: &mut Page) {
     // what still needs a lookup: by id when we have one, otherwise by name
     let (by_id, by_name): (Vec<String>, Vec<String>) = {
         let mut c = cache.lock();
-        for s in crate::store::subscriptions() {
-            if let Some(a) = s.avatar {
+        for s in crate::store::subscriptions().iter() {
+            if let Some(a) = &s.avatar {
                 c.entry(format!("id:{}", s.channel_id)).or_insert_with(|| a.clone());
                 c.entry(name_key(&s.name)).or_insert(format!("{}|{a}", s.channel_id));
             }
@@ -477,25 +477,34 @@ pub fn subscribed_channels() -> Result<Vec<ChannelItem>> {
     Ok(out)
 }
 
-/// The account's subscriptions feed, following a few continuations.
-pub fn subscriptions_videos(max_pages: usize) -> Result<Vec<VideoItem>> {
+/// The account's subscriptions feed: the first `pages` pages and the token for the next.
+pub fn subscriptions_videos(pages: usize) -> Result<(Vec<VideoItem>, Option<String>)> {
     let mut page = subscriptions_feed()?;
-    let mut out: Vec<VideoItem> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for n in 0..max_pages {
-        out.extend(page.items.drain(..).filter_map(|i| match i {
-            Item::Video(v) if seen.insert(v.id.clone()) => Some(v),
-            _ => None,
-        }));
-        match page.continuation.take() {
-            Some(tok) if n + 1 < max_pages => match browse_continue(&tok) {
-                Ok(p) => page = p,
-                Err(_) => break,
+    let mut out = Vec::new();
+    let mut n = 1;
+    loop {
+        let cont = page.continuation.take();
+        out.extend(page_videos(page));
+        match cont {
+            Some(tok) if n < pages => match browse_continue(&tok) {
+                Ok(p) => {
+                    page = p;
+                    n += 1;
+                }
+                // keep what arrived; scrolling retries the same page
+                Err(_) => return Ok((out, Some(tok))),
             },
-            _ => break,
+            cont => return Ok((out, cont)),
         }
     }
-    Ok(out)
+}
+
+/// The videos of a feed page (the TV feed has no other items worth showing).
+pub fn page_videos(p: Page) -> impl Iterator<Item = VideoItem> {
+    p.items.into_iter().filter_map(|i| match i {
+        Item::Video(v) => Some(v),
+        _ => None,
+    })
 }
 
 /// Copies the account's subscriptions into the local list. Returns how many were new.

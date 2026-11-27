@@ -1,10 +1,10 @@
 //! Video surface + YouTube-style controls.
-use super::controller::Player;
+use super::controller::{Player, PlayerEvent};
 use crate::api::json::format_duration;
 use crate::api::services;
 use crate::store;
 use crate::ui::app::{Route, UiState, navigate};
-use crate::ui::{icon, pal};
+use crate::ui::{BI_MIDNIGHT_BLUE, BI_PURPLE, bi_midnight_bar_fill, icon, pal};
 use gpui_kit::*;
 use gpui_kit::prelude::*;
 use std::cell::Cell;
@@ -24,6 +24,8 @@ pub struct PlayerView {
     player: Entity<Player>,
     /// Repaints "Stats for nerds" every second while it's open (one task, not one per frame)
     stats_tick: Option<Task<()>>,
+    /// hides the controls and the pointer once the mouse rests (replaced on every move)
+    idle: Option<Task<()>>,
     pub mini: bool,
     /// shown in the picture-in-picture window
     pub pip: bool,
@@ -46,14 +48,15 @@ pub struct PlayerView {
     area: Rc<Cell<Bounds<Pixels>>>,
     /// the annotation under the pointer (shows a highlight's rollover text)
     hover_annotation: Option<String>,
-    _sub: Subscription,
+    _subs: [Subscription; 2],
 }
 
 impl PlayerView {
     pub fn new(player: Entity<Player>, mini: bool, cx: &mut Context<Self>) -> Self {
-        let sub = cx.observe(&player, |_, _, cx| cx.notify());
+        let subs = Self::follow(&player, cx);
         Self {
             stats_tick: None,
+            idle: None,
             player,
             mini,
             pip: false,
@@ -72,24 +75,57 @@ impl PlayerView {
             press_boosted: false,
             area: Rc::new(Cell::new(Bounds::default())),
             hover_annotation: None,
-            _sub: sub,
+            _subs: subs,
         }
+    }
+
+    /// Redraws on the player's state changes and on every new video frame.
+    fn follow(player: &Entity<Player>, cx: &mut Context<Self>) -> [Subscription; 2] {
+        [
+            cx.observe(player, |_, _, cx| cx.notify()),
+            cx.subscribe(player, |_, _, ev: &PlayerEvent, cx| {
+                if matches!(ev, PlayerEvent::Frame) {
+                    cx.notify();
+                }
+            }),
+        ]
+    }
+
+    /// Rebinds this view to another tab's live `Player` entity without recreating the view.
+    pub fn set_player(&mut self, player: Entity<Player>, cx: &mut Context<Self>) {
+        if self.player.entity_id() == player.entity_id() {
+            return;
+        }
+        if std::mem::take(&mut self.press_boosted) {
+            self.player.update(cx, |p, _| p.end_boost());
+        }
+        self.player = player;
+        self._subs = Self::follow(&self.player, cx);
+        self.menu = None;
+        self.drag_seek = None;
+        self.drag_vol = false;
+        self.hover_frac = None;
+        self.zone_seek = None;
+        self.press = None;
+        self.hover_annotation = None;
+        self.stats_tick = None;
+        cx.notify();
     }
 
     fn poke(&mut self, cx: &mut Context<Self>) {
         let hide = Duration::from_millis(store::settings_snapshot().controls_hide_ms.max(800));
         self.show_until = Instant::now() + hide;
         cx.notify();
-        let until = self.show_until;
-        cx.spawn(async move |this, cx| {
+        self.idle = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(hide + Duration::from_millis(100)).await;
             let _ = this.update(cx, |v, cx| {
-                if v.show_until == until {
-                    cx.notify();
+                // the pointer goes with the controls, playing or paused; moving it brings both back
+                if v.hovering && !v.mini && v.menu.is_none() && v.drag_seek.is_none() {
+                    crate::ui::hide_cursor();
                 }
+                cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     fn frac_in(b: Bounds<Pixels>, x: Pixels) -> f32 {
@@ -101,10 +137,35 @@ impl PlayerView {
         (dx / w).clamp(0.0, 1.0)
     }
 
+    /// The strip around the seek bar (the bar itself is 3px) where hovering shows the
+    /// preview and pressing seeks: the same test for both, so a visible preview always
+    /// means a press goes there.
+    fn near_seek(sb: Bounds<Pixels>, p: Point<Pixels>) -> bool {
+        p.y >= sb.origin.y - SEEK_ABOVE && p.y <= sb.origin.y + sb.size.height + SEEK_BELOW && p.x >= sb.origin.x && p.x <= sb.origin.x + sb.size.width
+    }
+
+    /// Ends a seek-bar or volume drag: the seek happens on release.
+    fn end_drag(&mut self, cx: &mut Context<Self>) {
+        if let Some(f) = self.drag_seek.take() {
+            self.player.update(cx, |p, cx| {
+                let d = p.duration;
+                p.seek_to(f as f64 * d);
+                cx.notify();
+            });
+        }
+        self.drag_vol = false;
+        cx.notify();
+    }
+
     fn controls_visible(&self, paused: bool) -> bool {
         paused || self.menu.is_some() || self.drag_seek.is_some() || Instant::now() < self.show_until
     }
 }
+
+/// How far above and below the seek bar a hover previews and a press seeks (below:
+/// down to the control row, which keeps its presses for its buttons).
+const SEEK_ABOVE: Pixels = px(18.);
+const SEEK_BELOW: Pixels = px(8.);
 
 fn speed_label(s: f64) -> String {
     if (s - 1.0).abs() < 0.001 { "Normal".into() } else { format!("{s}") }
@@ -169,7 +230,7 @@ impl Render for PlayerView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(img(SharedString::from(t)).h(relative(0.7)).rounded_xl().object_fit(ObjectFit::Contain))
+                            .child(img(SharedString::from(t)).h(relative(0.7)).rounded_sm().object_fit(ObjectFit::Contain))
                             .child(
                                 div()
                                     .absolute()
@@ -180,7 +241,7 @@ impl Render for PlayerView {
                                     .gap_2()
                                     .px_2()
                                     .py_1()
-                                    .rounded_md()
+                                    .rounded_sm()
                                     .bg(hsla(0., 0., 0., 0.6))
                                     .text_xs()
                                     .text_color(white())
@@ -220,12 +281,7 @@ impl Render for PlayerView {
                     this.player.update(cx, |p, _| p.set_volume(f as f64 * 100.0));
                 } else {
                     let sb = this.seek_bounds.get();
-                    let near = ev.position.y >= sb.origin.y - px(12.) && ev.position.y <= sb.origin.y + sb.size.height + px(8.);
-                    this.hover_frac = if near && ev.position.x >= sb.origin.x && ev.position.x <= sb.origin.x + sb.size.width {
-                        Some(Self::frac_in(sb, ev.position.x))
-                    } else {
-                        None
-                    };
+                    this.hover_frac = Self::near_seek(sb, ev.position).then(|| Self::frac_in(sb, ev.position.x));
                 }
                 this.poke(cx);
             }))
@@ -234,42 +290,41 @@ impl Render for PlayerView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                    if this.mini || this.drag_seek.is_some() || this.hover_frac.is_none() {
+                    // decided from the press itself: a click without a mouse move
+                    // since the controls appeared still seeks
+                    let paused = this.player.read(cx).paused;
+                    if this.mini || this.drag_seek.is_some() || !this.controls_visible(paused) || !Self::near_seek(this.seek_bounds.get(), ev.position) {
                         return;
                     }
                     let f = Self::frac_in(this.seek_bounds.get(), ev.position.x);
                     this.drag_seek = Some(f);
                     this.hover_frac = Some(f);
                     this.zone_seek = Some(Instant::now());
+                    // a seek isn't a press-and-hold: the controls may swallow this press's
+                    // release, which would leave the 2x timer running
+                    this.press = None;
                     cx.notify();
                 }),
             )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                    if let Some(f) = this.drag_seek.take() {
-                        this.player.update(cx, |p, _| {
-                            let d = p.duration;
-                            p.seek_to(f as f64 * d)
-                        });
-                    }
-                    this.drag_vol = false;
-                    cx.notify();
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                    if let Some(f) = this.drag_seek.take() {
-                        this.player.update(cx, |p, _| {
-                            let d = p.duration;
-                            p.seek_to(f as f64 * d)
-                        });
-                    }
-                    this.drag_vol = false;
-                    cx.notify();
-                }),
-            )
+            // the release ends a drag wherever it lands: watched before any element sees it,
+            // since the controls stop clicks from reaching the click-to-pause layer
+            .when(self.drag_seek.is_some() || self.drag_vol, |d| {
+                let view = cx.entity().downgrade();
+                d.child(
+                    canvas(
+                        |_, _, _| {},
+                        move |_, _, window, _| {
+                            window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                                if phase == DispatchPhase::Capture && ev.button == MouseButton::Left {
+                                    let _ = view.update(cx, |this, cx| this.end_drag(cx));
+                                }
+                            });
+                        },
+                    )
+                    .absolute()
+                    .size_0(),
+                )
+            })
             .child(surface);
 
         // click layer: pause / double-click fullscreen
@@ -462,7 +517,7 @@ impl Render for PlayerView {
                     .gap_2()
                     .px_4()
                     .py_2()
-                    .rounded_md()
+                    .rounded_sm()
                     .bg(hsla(0., 0., 0., 0.75))
                     .border_1()
                     .border_color(hsla(0., 0., 1., 0.3))
@@ -491,7 +546,7 @@ impl Render for PlayerView {
                     .gap_2()
                     .px_4()
                     .py_2()
-                    .rounded_md()
+                    .rounded_sm()
                     .bg(hsla(0., 0., 0., 0.75))
                     .text_color(white())
                     .text_sm()
@@ -786,8 +841,10 @@ impl PlayerView {
                     .left_0()
                     .w_full()
                     .h(px(3.))
-                    .bg(hsla(0., 0., 1., 0.2))
-                    .child(div().h_full().w(relative(frac)).bg(pal(cx).accent)),
+                    .bg(rgba(0x1b1128cc))
+                    .when(frac > 0.0, |d| {
+                        d.child(div().h_full().w(relative(frac)).child(bi_midnight_bar_fill(0.0, 1.0)))
+                    }),
             )
     }
 
@@ -806,7 +863,7 @@ impl PlayerView {
         let st = store::settings_snapshot();
         let heatmap = if st.show_heatmap { pl.heatmap.clone() } else { Vec::new() };
         let jump_to = if st.jump_ahead && !self.mini { pl.jump_ahead_target() } else { None };
-        let has_next = pl.queue_pos.map(|i| i + 1 < pl.queue.len()).unwrap_or(false) || crate::ui::app::has_autoplay_next(cx);
+        let has_next = pl.queue_pos.map(|i| i + 1 < pl.queue.len()).unwrap_or(false);
         let chapter_title = pl.current_chapter().map(|c| c.title.clone());
         let is_live = pl.streams.as_ref().map(|s| s.is_live).unwrap_or(false);
         let sb_show = store::settings_snapshot().sponsorblock;
@@ -814,7 +871,6 @@ impl PlayerView {
         let frac = if duration > 0.0 { (time / duration) as f32 } else { 0.0 };
         let cache_frac = if duration > 0.0 { (cache / duration).min(1.0) as f32 } else { 0.0 };
         let hover = self.hover_frac.filter(|_| duration > 0.0 && self.hovering);
-        let accent = p.accent;
         let seek_b = self.seek_bounds.clone();
         let vol_b = self.vol_bounds.clone();
         let _ = window;
@@ -855,14 +911,45 @@ impl PlayerView {
             let local = |f: f32| ((f - a) / w).clamp(0.0, 1.0);
             let hovered_here = hover.map(|h| h >= a && h < b).unwrap_or(false);
             let h_px = if hovered_here && multi { 9. } else { base_h };
+            let played_local = local(frac);
+            let played_end = a + w * played_local;
             let seg = div()
                 .relative()
                 .size_full()
                 .overflow_hidden()
-                .bg(hsla(0., 0., 1., 0.25))
-                .child(div().absolute().top_0().left_0().h_full().w(relative(local(cache_frac))).bg(hsla(0., 0., 1., 0.4)))
-                .when_some(hover, |d, hv| d.child(div().absolute().top_0().left_0().h_full().w(relative(local(hv))).bg(hsla(0., 0., 1., 0.5))))
-                .child(div().absolute().top_0().left_0().h_full().w(relative(local(frac))).bg(accent));
+                .bg(rgba(0x1f142bcc))
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .h_full()
+                        .w(relative(local(cache_frac)))
+                        .bg(rgb(BI_PURPLE).opacity(0.42)),
+                )
+                .when_some(hover, |d, hv| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .h_full()
+                            .w(relative(local(hv)))
+                            .bg(rgb(0xc864b8).opacity(0.45)),
+                    )
+                })
+                .when(played_local > 0.0, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .h_full()
+                            .w(relative(played_local))
+                            // the whole flag gradient spans the played part, across chapter gaps
+                            .child(bi_midnight_bar_fill(a / frac, played_end / frac)),
+                    )
+                });
             bar = bar.child(
                 div()
                     .absolute()
@@ -885,7 +972,7 @@ impl PlayerView {
                         .left(relative((start / duration) as f32))
                         .w(relative((len / duration) as f32))
                         .h(relative(k.clamp(0.04, 1.0)))
-                        .bg(hsla(0., 0., 1., 0.22)),
+                        .bg(rgb(BI_PURPLE).opacity(0.38)),
                 );
             }
             bar = bar.child(graph);
@@ -916,7 +1003,9 @@ impl PlayerView {
                 .ml(px(-6.5))
                 .size(px(13.))
                 .rounded_full()
-                .bg(accent)
+                .bg(rgb(BI_MIDNIGHT_BLUE))
+                .border(px(1.5))
+                .border_color(rgba(0xf5e8ffdd))
                 .when(!active, |d| d.invisible()),
         );
         let bar = bar.on_mouse_down(
@@ -945,7 +1034,7 @@ impl PlayerView {
                         .w(fw)
                         .h(fh)
                         .overflow_hidden()
-                        .rounded_lg()
+                        .rounded_sm()
                         .border_2()
                         .border_color(white())
                         .bg(black())
@@ -1007,7 +1096,7 @@ impl PlayerView {
                 move |_, _, cx| pp.update(cx, |p, cx| { p.toggle_pause(); cx.notify() })
             }))
             .when(has_next, |d| {
-                d.child(ctl_btn("c-next", "skip-forward").on_click(|_, window, cx| crate::ui::app::play_next(window, cx)))
+                d.child(ctl_btn("c-next", "skip-forward").on_click(|_, _, cx| crate::ui::app::play_next(cx)))
             })
             .child(
                 div()
@@ -1026,11 +1115,31 @@ impl PlayerView {
                             .h(px(4.))
                             .mx_2()
                             .rounded_full()
-                            .bg(hsla(0., 0., 1., 0.3))
+                            .bg(rgba(0x2a1b38bb))
                             .cursor_pointer()
                             .child(canvas(move |b, _, _| vol_b.set(b), |_, _, _, _| {}).absolute().size_full())
-                            .child(div().h_full().rounded_full().w(relative(vol_frac)).bg(white()))
-                            .child(div().absolute().top(px(-4.)).left(relative(vol_frac)).ml(px(-6.)).size(px(12.)).rounded_full().bg(white()))
+                            .when(vol_frac > 0.0, |d| {
+                                d.child(
+                                    div()
+                                        .h_full()
+                                        .rounded_full()
+                                        .overflow_hidden()
+                                        .w(relative(vol_frac))
+                                        .child(bi_midnight_bar_fill(0.0, 1.0)),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(-4.))
+                                    .left(relative(vol_frac))
+                                    .ml(px(-6.))
+                                    .size(px(12.))
+                                    .rounded_full()
+                                    .bg(rgb(BI_MIDNIGHT_BLUE))
+                                    .border_1()
+                                    .border_color(rgba(0xf5e8ffdd)),
+                            )
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, ev: &MouseDownEvent, _, cx| {
@@ -1054,7 +1163,7 @@ impl PlayerView {
                         .ml_3()
                         .px_2()
                         .py_1()
-                        .rounded_md()
+                        .rounded_sm()
                         .cursor_pointer()
                         .hover(|s| s.bg(hsla(0., 0., 1., 0.15)))
                         .text_sm()
@@ -1157,18 +1266,18 @@ impl PlayerView {
                 0.,
                 linear_color_stop(
                     hsla(
-                        0.,
-                        0.,
-                        0.,
+                        270. / 360.,
+                        0.65,
+                        0.025,
                         match store::settings_snapshot().controls_shade.as_str() {
-                            "light" => 0.45,
-                            "strong" => 0.92,
-                            _ => 0.75,
+                            "light" => 0.48,
+                            "strong" => 0.94,
+                            _ => 0.78,
                         },
                     ),
                     0.,
                 ),
-                linear_color_stop(hsla(0., 0., 0., 0.), 1.),
+                linear_color_stop(hsla(270. / 360., 0.65, 0.025, 0.), 1.),
             ))
             .children(preview)
             .child(
@@ -1224,7 +1333,7 @@ impl PlayerView {
             .max_w(px(470.))
             .p_3()
             .pr_8()
-            .rounded_lg()
+            .rounded_sm()
             .bg(hsla(0., 0., 0., 0.72))
             .text_xs()
             .text_color(white())
@@ -1259,7 +1368,6 @@ impl PlayerView {
                     .child(div().w(px(130.)).flex_none().text_right().font_weight(FontWeight::SEMIBOLD).child(k))
                     .child(div().flex_1().text_color(hsla(0., 0., 1., 0.85)).child(v))
             }))
-            .with_animation("stats-in", Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()), |d, t| d.opacity(t))
     }
 
     fn render_menu(&mut self, menu: Menu, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1311,7 +1419,7 @@ impl PlayerView {
             .max_h(px(380.))
             .overflow_y_scroll()
             .py_2()
-            .rounded_xl()
+            .rounded_sm()
             .bg(hsla(0., 0., 0.11, 0.92))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(|_, _, cx| cx.stop_propagation())
@@ -1441,9 +1549,9 @@ impl PlayerView {
                         .justify_center()
                         .gap_3()
                         .py_2()
-                        .child(div().id("s-dec").px_3().py_1().rounded_md().bg(hsla(0., 0., 1., 0.15)).cursor_pointer().text_color(white()).child("− 0.05").on_click(cx.listener(|t, _, _, cx| t.player.update(cx, |p, cx| { let s = p.speed; p.set_speed(s - 0.05); cx.notify() }))))
+                        .child(div().id("s-dec").px_3().py_1().rounded_sm().bg(hsla(0., 0., 1., 0.15)).cursor_pointer().text_color(white()).child("− 0.05").on_click(cx.listener(|t, _, _, cx| t.player.update(cx, |p, cx| { let s = p.speed; p.set_speed(s - 0.05); cx.notify() }))))
                         .child(div().text_color(white()).text_sm().child(format!("{:.2}x", cur)))
-                        .child(div().id("s-inc").px_3().py_1().rounded_md().bg(hsla(0., 0., 1., 0.15)).cursor_pointer().text_color(white()).child("+ 0.05").on_click(cx.listener(|t, _, _, cx| t.player.update(cx, |p, cx| { let s = p.speed; p.set_speed(s + 0.05); cx.notify() })))),
+                        .child(div().id("s-inc").px_3().py_1().rounded_sm().bg(hsla(0., 0., 1., 0.15)).cursor_pointer().text_color(white()).child("+ 0.05").on_click(cx.listener(|t, _, _, cx| t.player.update(cx, |p, cx| { let s = p.speed; p.set_speed(s + 0.05); cx.notify() })))),
                 );
             }
             Menu::Captions => {
@@ -1457,7 +1565,7 @@ impl PlayerView {
                 );
                 for (i, c) in tracks.iter().enumerate() {
                     panel = panel.child(
-                        row(SharedString::from(format!("cap-{i}")), None, format!("{}{}", c.name, if c.auto && !c.name.contains("auto") { " (auto-generated)" } else { "" }), None, cur == Some(i))
+                        row(SharedString::from(format!("cap-{i}")), None, c.name.clone(), None, cur == Some(i))
                             .on_click(cx.listener(move |t, _, _, cx| {
                                 t.menu = None;
                                 t.player.update(cx, |p, cx| p.set_caption(Some(i), cx));
@@ -1489,5 +1597,23 @@ impl PlayerView {
             .bottom(px(64.))
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(panel.relative().right_0().bottom_0())
+    }
+}
+
+#[cfg(test)]
+mod seek_zone_tests {
+    use super::{PlayerView, SEEK_ABOVE, SEEK_BELOW};
+    use gpui_kit::{Bounds, point, px, size};
+
+    #[test]
+    fn the_press_zone_is_the_preview_zone_around_the_bar() {
+        let bar = Bounds::new(point(px(12.), px(645.)), size(px(1256.), px(3.)));
+        let at = |x: f32, y: f32| PlayerView::near_seek(bar, point(px(x), px(y)));
+        assert!(at(400., 646.), "on the bar");
+        assert!(at(400., 645. - f32::from(SEEK_ABOVE)), "top edge of the zone");
+        assert!(at(400., 648. + f32::from(SEEK_BELOW)), "bottom edge of the zone");
+        assert!(!at(400., 644. - f32::from(SEEK_ABOVE)), "above it: the video");
+        assert!(!at(400., 649. + f32::from(SEEK_BELOW)), "below it: the buttons");
+        assert!(!at(5., 646.), "left of the bar");
     }
 }

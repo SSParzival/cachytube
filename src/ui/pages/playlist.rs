@@ -1,6 +1,5 @@
 use crate::api::innertube;
 use crate::api::types::*;
-use crate::player::controller::player;
 use crate::store;
 use crate::ui::app::{Route, confirm, navigate, prompt_text};
 use crate::ui::cards::*;
@@ -21,7 +20,7 @@ pub struct PlaylistPage {
     videos: Load<Vec<VideoItem>>,
     continuation: Option<String>,
     loading_more: bool,
-    scroll: ScrollHandle,
+    scroll: PageScrollHandle,
     protected: bool,
     info: Option<PlaylistItem>,
     /// loaded through the signed-in account (continuations go there too)
@@ -54,6 +53,9 @@ impl PlaylistPage {
                     Ok((p, authed)) => {
                         this.authed = authed;
                         this.title = p.info.title.clone();
+                        if !this.title.is_empty() {
+                            crate::ui::app::set_tab_title_for_page(cx.entity_id(), this.title.clone(), cx);
+                        }
                         this.owner = p.info.channel_name.clone().map(|n| (n, p.info.channel_id.clone()));
                         this.count_text = p.info.video_count_text.clone();
                         this.description = p.description.clone();
@@ -87,6 +89,11 @@ impl PlaylistPage {
     /// Videos after the search filter and sort, with their index in the playlist.
     fn visible(&self, cx: &App) -> Vec<(usize, VideoItem)> {
         let q = self.filter.as_ref().map(|f| f.read(cx).value().trim().to_lowercase()).unwrap_or_default();
+        let display_title = |v: &VideoItem| -> String {
+            crate::api::services::original_title_cached(&v.id)
+                .flatten()
+                .unwrap_or_else(|| v.title.clone())
+        };
         let mut v: Vec<(usize, VideoItem)> = self
             .videos
             .ready()
@@ -94,10 +101,10 @@ impl PlaylistPage {
             .unwrap_or_default()
             .into_iter()
             .enumerate()
-            .filter(|(_, v)| q.is_empty() || v.title.to_lowercase().contains(&q) || v.channel_name.to_lowercase().contains(&q))
+            .filter(|(_, v)| q.is_empty() || display_title(v).to_lowercase().contains(&q) || v.channel_name.to_lowercase().contains(&q))
             .collect();
         match self.sort {
-            1 => v.sort_by(|a, b| a.1.title.to_lowercase().cmp(&b.1.title.to_lowercase())),
+            1 => v.sort_by(|a, b| display_title(&a.1).to_lowercase().cmp(&display_title(&b.1).to_lowercase())),
             2 => v.sort_by(|a, b| b.1.duration_secs.unwrap_or(0).cmp(&a.1.duration_secs.unwrap_or(0))),
             3 => v.sort_by(|a, b| a.1.duration_secs.unwrap_or(u64::MAX).cmp(&b.1.duration_secs.unwrap_or(u64::MAX))),
             4 => v.sort_by(|a, b| a.1.channel_name.to_lowercase().cmp(&b.1.channel_name.to_lowercase())),
@@ -116,7 +123,7 @@ impl PlaylistPage {
             videos: Load::Loading,
             continuation: None,
             loading_more: false,
-            scroll: ScrollHandle::new(),
+            scroll: PageScrollHandle::default(),
             protected: false,
             info: None,
             authed: false,
@@ -185,10 +192,7 @@ impl PlaylistPage {
             idx = 0;
         }
         let first = q[idx].id.clone();
-        player(cx).update(cx, |p, _| {
-            p.queue = q;
-            p.queue_pos = Some(idx);
-        });
+        crate::player::controller::set_pending_queue(q, idx, cx);
         let list = if shuffle { None } else { Some(self.playlist_param()) };
         navigate(Route::Watch { id: first, playlist: list, start: None }, window, cx);
     }
@@ -211,19 +215,21 @@ impl Render for PlaylistPage {
             .flex_none()
             .gap_4()
             .w(px(360.))
-            .p_6()
-            .rounded_2xl()
-            .bg(linear_gradient(180., linear_color_stop(p.hover, 0.), linear_color_stop(p.bg, 1.)))
+            .p_5()
+            .rounded_sm()
+            .border_1()
+            .border_color(p.border)
+            .bg(p.surface2)
             .child(
                 div()
                     .w_full()
                     .h(px(176.))
-                    .rounded_xl()
+                    .rounded_sm()
                     .overflow_hidden()
                     .bg(p.surface)
                     .when_some(thumb, |d, t| d.child(img(SharedString::from(t)).size_full().object_fit(ObjectFit::Cover))),
             )
-            .child(div().text_2xl().font_weight(FontWeight::BOLD).text_color(p.text).child(self.title.clone()))
+            .child(div().text_2xl().font_weight(FontWeight::BOLD).text_color(p.text).child(selectable_text("pl-title", self.title.clone(), cx)))
             .when_some(owner, |d, (name, cid)| {
                 d.child(
                     div()
@@ -316,7 +322,7 @@ impl Render for PlaylistPage {
                             .w(px(260.))
                             .px_3()
                             .h_8()
-                            .rounded_full()
+                            .rounded_sm()
                             .bg(p.chip)
                             .child(icon("search").size_4().text_color(p.text2))
                             .child(div().flex_1().child(gpui_kit::component::input::Input::new(f).appearance(false).cleanable(true))),
@@ -351,10 +357,7 @@ impl Render for PlaylistPage {
                                         // play from this index keeping the playlist as queue
                                         let videos = page.videos.ready().cloned().unwrap_or_default();
                                         let param = page.playlist_param();
-                                        player(cx).update(cx, |p, _| {
-                                            p.queue = videos;
-                                            p.queue_pos = Some(i);
-                                        });
+                                        crate::player::controller::set_pending_queue(videos, i, cx);
                                         let id = vid.clone();
                                         navigate(Route::Watch { id, playlist: Some(param), start: None }, window, cx);
                                     }

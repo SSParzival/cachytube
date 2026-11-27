@@ -1,306 +1,200 @@
 <p align="center">
-  <img src="assets/logo.png" alt="Stream Tube" width="120">
+  <img src="assets/logo.png" alt="Cachytube" width="96">
 </p>
 
-<h1 align="center">Stream Tube</h1>
+<h1 align="center">Cachytube</h1>
 
-<p align="center">
-  A native YouTube client for Windows and Linux, written in Rust.<br>
-  No browser, no ads, no tracking. SponsorBlock, DeArrow and Return YouTube Dislike built in.
-</p>
+Cliente nativo de YouTube compilado solo para este equipo: CachyOS, Intel i5-14600KF
+(x86-64-v3), Radeon RX 9070 XT, KDE Plasma en Wayland. Es una versión de
+[Stream Tube](https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop) (Rust + GPUI + libmpv)
+con el tema Bisexual Midnight sobre negro AMOLED, sin Shorts, sin Explorar y sin
+soporte para Windows ni macOS.
 
-<p align="center">
-  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-0078D6" alt="Windows and Linux">
-  <img src="https://img.shields.io/github/v/release/Avaneesh-Inamdar/Stream-Tube-Desktop?include_prereleases&sort=semver&label=release" alt="Latest release">
-  <a href="https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop/releases"><img src="https://img.shields.io/github/downloads/Avaneesh-Inamdar/Stream-Tube-Desktop/total?label=downloads&color=FF0033&cacheSeconds=3600" alt="Total downloads"></a>
-  <img src="https://img.shields.io/badge/built%20with-Rust-B7410E" alt="Rust">
-  <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license">
-</p>
+## Qué hace
 
-<p align="center">
-  <img src="docs/screenshots/home.png" alt="Home feed" width="900">
-</p>
+- Reproduce el stream directamente con libmpv, así que YouTube nunca carga anuncios.
+- SponsorBlock, DeArrow y Return YouTube Dislike integrados.
+- Inicio y Suscripciones (locales o de tu cuenta de Google), la sección Tú (historial,
+  listas, ver más tarde, favoritos, descargas), canales, búsqueda, directos,
+  comentarios y capítulos.
+- Historial, ver más tarde, favoritos y listas en SQLite local. Importa desde Takeout,
+  NewPipe, FreeTube u OPML.
+- Descargas con yt-dlp y FFmpeg.
+- Miniplayer (560×315, abajo a la derecha) y picture-in-picture.
 
-## Why
+## Comportamiento
 
-I wanted YouTube on my desktop without keeping a browser tab open, and without the
-ads, autoplaying junk and sponsor reads. The existing options were either Electron
-apps that eat a gigabyte of RAM or web frontends that break every other week.
-Stream Tube is a single native app: the UI is drawn on the GPU with
-[GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui), and video
-goes through libmpv, so it starts fast and scrolls smoothly even with big feeds.
+- La ventana abre siempre maximizada, con la barra de título de KWin (minimizar,
+  maximizar, cerrar) y se puede redimensionar. `F` pone el vídeo en pantalla completa.
+- Arranca en Suscripciones y el logo lleva a Suscripciones.
+- Suscripciones (con sesión iniciada) muestra el feed de la cuenta del más nuevo al más
+  antiguo, con los directos arriba. Al llegar al final carga la página siguiente, igual
+  que youtube.com. La página se actualiza sola cada 10 minutos y guarda el último feed
+  para mostrarlo al instante al abrir la app.
+- Los vídeos abren en modo teatro (`T` lo alterna) a 1,5×.
+- Sin reproducción automática: al terminar un vídeo, o un vídeo de una lista, se detiene.
+  Tampoco hay vistas previas al pasar el ratón.
+- Fuera: Shorts (en feeds, búsqueda, canales y suscripciones), Explorar, los chips de
+  categoría ("All", "Music", "Gaming"…), el interruptor de autoplay y los vídeos
+  sugeridos al ver un vídeo (la columna "Up next" ya no existe ni se descarga).
 
-## What it does
+## IA de YouTube desactivada
 
-**No ads, anywhere**
-- No pre-roll, mid-roll or overlay ads: the app plays the video stream directly, so YouTube's ads are never loaded
-- No promoted videos, banners or sponsored cards in Home, search or Shorts
-- Sponsor reads inside videos are skipped too, with SponsorBlock (below)
-- Nothing to install or keep updated: it isn't an ad blocker that YouTube can break, ads simply aren't part of how the app plays video
+- Siempre el audio original: los doblajes automáticos nunca se eligen solos (el ajuste
+  "Force original audio" desapareció; en el menú de audio sigues pudiendo elegir otra pista).
+- Sin subtítulos generados por reconocimiento de voz ni traducciones automáticas: solo
+  los subtítulos subidos por el canal.
+- Sin el botón "Jump ahead" (salto a la parte más vista) ni su ajuste.
+- La barra de progreso mantiene el punto elegido hasta que mpv termina de saltar, y
+  una pulsación cerca de la barra cuenta aunque el ratón no se haya movido antes.
 
-**Watching**
-- Home, Shorts, Subscriptions, Explore categories, channels (including their courses and shows), playlists and search, with search suggestions and your recent searches
-- A personal Home without an account: "For you" recommends videos related to what you've watched and searched in the app, mixed with new uploads from your subscriptions. Signed in, Home is your own YouTube Home feed
-- Tabs: Ctrl+click anything (or *Open in new tab* in a video's menu) to open it in the background, and switch with Ctrl+Tab, Ctrl+1…9 or a click. Ctrl+T opens a new tab, Ctrl+W or a middle click closes one
-- Videos made for kids (YouTube Kids) play and download like any other video
-- Old video annotations are back: notes, speech bubbles and clickable links from YouTube's annotation archive, drawn over the video where they used to be (turn them off in *Settings → Player* or from the player's gear menu)
-- Arabic, Hebrew and other right-to-left text is shown in the right order
-- Shorts follow your account's recommendations when you're signed in, or start from the Shorts you watched last
-- libmpv player with hardware decoding, codec preference (AV1, VP9 or H.264), 360p up to 4K, enhanced bitrate, speed control (remembered per channel if you want), captions you can style (font, colour, opacity, background and edge, with a live preview), chapters and seek-bar preview thumbnails
-- A chapters panel beside the player, like youtube.com: click the chapter name in the player bar (or *View all* under the description) to list every chapter with its thumbnail, follow the one playing, and jump to any of them
-- Timestamps in descriptions and comments seek the video and bring the player back into view
-- Resumes where you left off, remembers your last quality, autoplays the next video or loops, and plays whole playlists as a queue
-- A miniplayer while you browse that you can drag anywhere and resize (it remembers where you put it), a picture-in-picture window, theater mode and fullscreen
-- Keeps playing when minimized, or pauses and resumes when you come back
-- Live streams with live chat (Top chat or every message), and chatting when signed in
-- Shorts in a vertical player that moves to the next one by itself, or open them in the regular player. Shorts comments open their replies as threads too
-- Hold Space or press and hold on the video to play at 2x
-- Hover previews: rest the pointer on a thumbnail and it plays inside it, muted, with a seek bar to skip around
-- Most replayed graph with "jump ahead", ambient glow around the player (on or off from the player's gear menu), force original audio instead of auto-dubbing
-- A screenshot button in the player bar
-- Comments sorted by Top, Timed or Newest. *Timed* works like youtube.com: comments that mention a moment of the video appear as playback reaches it
-- Comments show animated GIFs, stickers and channel emojis, and replies are drawn as threads, with answers to a reply nested under it. Long comments and channel descriptions are shortened with *Read more* / *Show more*
-- Keyboard shortcuts for everything you'd expect (play/pause, seek, volume, captions, fullscreen, theater, picture-in-picture, next/previous, and Ctrl+←/→ for the previous/next chapter)
-- "Open in external player" with no setup: it uses VLC or mpv if one is installed, otherwise your default video player, and continues from where you were
-- Right-click the video for loop, copy link (optionally at the current time), screenshot and **Stats for nerds**: resolution, codecs, dropped frames, hardware decoding, bitrate, buffer health and connection speed, updated live (also *Shift+I*)
+## Ajustes impuestos
 
-**Saves data**
-- Audio only mode fetches just the audio stream, so podcasts, music and talks use a fraction of the data
-- Pick a lower default quality, and turn off hover previews or seek-bar thumbnails if you're on a metered connection
+Tomados de la configuración de Enhancer for YouTube: volumen 65, calidad 1080p,
+chat oculto, tarjetas y anotaciones ocultas, comentarios visibles y
+ordenados por relevancia, 6 columnas en los feeds y 8 en la pestaña Vídeos de un canal,
+fondo `#000000`, texto `#CFCFCF` y `#C2C2C2`, idioma en_US.
 
-**Premium features, free**
-- No ads, background play, picture-in-picture, downloads, jump ahead and enhanced bitrate all work without YouTube Premium and without signing in
+Dos valores de esa configuración se reemplazaron por instrucciones explícitas: la
+velocidad (1,75 → 1,5) y el autoplay (allí activado, aquí eliminado). El acento morado
+`#A600FF` no se usa porque `customtheme` estaba en `false`; el acento sigue siendo `#D60270`.
 
-**Less noise**
-- SponsorBlock with per-category behaviour: skip automatically, ask, only mark it on the seek bar, or ignore
-- Use your own SponsorBlock private ID and see your contribution stats (segments, skips by others, time saved)
-- DeArrow titles and thumbnails, so you see what a video is actually about
-- Return YouTube Dislike counts
-- Hide Shorts, live streams, premieres, watched videos, comments, related videos, description, chapters, channel avatars, view counts and Explore
-- Block channels or keywords from every feed
+## Tema
 
-**Your data stays yours**
-- Subscriptions can live locally. The feed is built by fetching each channel directly, no account needed
-- Or sign in with your Google account to get your own Home feed, subscriptions, playlists, likes and subscribe button
-- Watch history and search history from your other devices sync in, with resume positions, and single entries can be removed
-- Connect your YouTube history (*Settings → General*) and it works the other way too: videos you watch in Stream Tube show up in your YouTube history, and your phone or TV resumes them where you stopped. You sign in once in a browser window with a fresh profile (Chrome, Edge, Brave or Chromium) that closes and is deleted afterwards, or load a `cookies.txt` file instead
-- History, watch later, favourites and playlists are stored in a local SQLite database, and you can pause or clear history at any time
-- Import from YouTube Takeout, NewPipe, FreeTube or OPML. Export to NewPipe JSON, YouTube CSV, OPML or a full backup
+Bisexual Midnight sobre negro AMOLED, con estructura de YouTube de 2014: cabecera plana con una franja
+de la bandera, esquinas de 2 px, avatares cuadrados, botones rectangulares con borde
+de 1 px, sin degradados en la interfaz, sin brillos y sin sombras decorativas.
 
-**Downloads**
-- Download video or audio in any quality through yt-dlp, with SponsorBlock chapters, from a download manager with progress
-- Without yt-dlp it falls back to the built-in downloader (360p/720p or audio)
-- yt-dlp and FFmpeg can be fetched from inside the app, on Windows and Linux (*Settings → Downloads*), with a progress bar, so nothing has to be installed by hand
+| Uso | Color |
+|---|---|
+| Acento (barra de progreso, suscribirse, logo) | `#D60270` |
+| Chip activo | `#9B4F96` |
+| Franja y enlaces del tema claro | `#0038A8` |
+| Fondo y barras | `#000000` |
+| Menús / hover / bordes | `#0A070D` / `#2A1A31` / `#2B1F33` |
+| Texto / secundario | `#CFCFCF` / `#C2C2C2` |
 
-**Open from the browser**
-- The [Stream Tube userscript](userscript/stream-tube.user.js) adds an *Open in Stream Tube* button to youtube.com (or press Alt+S). The video continues in the app from where you were. Install it with Tampermonkey or Violentmonkey; it can also send every video to the app by itself
-- `streamtube://open?url=<YouTube link>` links open the app, which is set up when you install it (or the first time the portable build runs)
+Los tests (`npm test`) comprueban que todo el texto cumple WCAG AA (cuerpo ≥ 7:1 sobre
+el fondo) en los temas oscuro y claro.
 
-**Network**
-- A proxy setting (HTTP or SOCKS) that covers browsing, playback, thumbnails, downloads and sign-in
-- On Linux, a choice of Wayland or X11, with an automatic switch to X11 if a Wayland window never shows up (ChromeOS)
-- IPv4-only mode, and a choice of playback client (visionOS, Android VR or yt-dlp) if videos ever stop loading
+## Rendimiento y memoria
 
-**Looks the way you like**
-- Dark, light or follow Windows
-- Seven accent colours used across the app, and the app icon changes colour to match, on the taskbar and on your desktop shortcuts too
-- Interface scaling, density, thumbnail corner style, grid columns, start page, language and region
-- Smooth page, dialog and menu transitions, and mouse-wheel scrolling that glides instead of jumping
-- Scrollbars you can drag (shown on hover, or always), and pages scroll from the keyboard too: Page Up/Down, Home/End, the arrow keys and Space
+- Compilado con `-C target-cpu=native` (Raptor Lake), LTO completo, `codegen-units = 1`
+  y enlazado con mold (`.cargo/config.toml`).
+- Decodificación por hardware con Vulkan Video (RADV), con VA-API como respaldo. Vulkan
+  no carga el driver VA-API de Mesa ni su LLVM y copia los cuadros a la RAM con menos CPU.
+- Conversión de color con libswscale en vez de zimg. A 2x en 1080p60 gasta la mitad de CPU
+  (≈3 ms por cuadro en un solo hilo, contra 0,6 ms repartidos en todos los núcleos).
+- mpv dibuja cada cuadro en formato `bgra` directamente en el búfer que recibe la
+  interfaz, sin un segundo búfer de 8 MB ni una pasada extra para fijar el alfa.
+- Un cuadro de vídeo vuelve a dibujar solo el reproductor. La barra superior, la barra
+  lateral y la página quedan en caché (vista raíz `Shell`).
+- La ventana sigue dibujando a la frecuencia del monitor cuando no tiene el foco (GPUI
+  la limitaba a ~30 fps), así que un vídeo en un monitor no se ralentiza al trabajar en el otro.
+- Búfer de mpv: 32 MiB hacia delante (30 s) y 8 MiB hacia atrás. El proxy pide el
+  siguiente trozo de 8 MiB mientras entrega el actual.
+- El progreso del historial se guarda en un hilo aparte y SQLite usa `synchronous=NORMAL`.
+- Mientras se reproduce un vídeo, KDE no apaga ni bloquea la pantalla ni suspende el
+  equipo (`org.freedesktop.ScreenSaver` y `PowerManagement.Inhibit`). Si es solo audio,
+  únicamente no suspende. Los controles multimedia de Plasma y de los audífonos llegan
+  por MPRIS, que también acepta cambiar la velocidad.
+- Sin vista previa al pasar el ratón (abría un segundo mpv). Modo ambiente y búsqueda
+  de actualizaciones desactivados.
+- Fuentes: el sistema de texto de GPUI indexa todas las fuentes instaladas al arrancar
+  (1352 archivos en este equipo). El lanzador apunta `FONTCONFIG_FILE` a una lista corta
+  (Inter, Noto para otros alfabetos y emoji, DejaVu para subtítulos; 74 archivos) que
+  `npm run install-app` genera en `~/.local/share/Cachytube/`.
+- Solo Vulkan: `vendor/gpui-pre-wgpu` desactiva el backend GL de wgpu, que cargaba
+  libgallium y libEGL de Mesa sin usarlos.
+- Miniaturas de vídeo decodificadas a 480×270 como máximo (las tarjetas miden unos
+  370 px de ancho a 2560 px con 6 columnas) y caché de imágenes de 64 MB.
+- Redimensionar: la lista de suscripciones y los grupos de canales se leen de memoria
+  (antes, 2 o 3 consultas SQLite por fotograma: 33,7 µs cada una frente a 0,05 µs, y
+  esperando al mismo cerrojo que las descargas del feed). La posición de la ventana ya no
+  se guarda mientras se arrastra.
+- Sin el reinicio automático en X11 de upstream: era un hilo que, si la ventana no se
+  dibujaba en 12 s, relanzaba la app en X11 y lo dejaba guardado.
+- El lanzador fija `MALLOC_ARENA_MAX=2`.
 
-**Keeps itself up to date**
-- Checks for new releases at startup and installs them in one click, and can update yt-dlp for you. Every download is checked against its SHA-256 before it is used
+Medido con el binario release en una sesión KWin sin pantalla a 2560×1440, con el perfil
+real (sesión iniciada, 121 suscripciones):
 
-## Performance
-
-Stream Tube versus youtube.com in Microsoft Edge (clean profile, no extensions) on
-the same Windows 11 PC, playing the same video. Numbers are the working set of
-every process involved, after browsing a few pages.
-
-| | youtube.com in Edge | Stream Tube 0.4.0-alpha |
+| | Antes | Ahora |
 |---|---|---|
-| Processes | 11–12 | 1 |
-| RAM, idle on Home | 1,073 MB | **~405 MB** |
-| RAM, playing a video | 1,203 MB | **~565 MB** |
+| Arranque en frío (fuentes fuera de la caché de disco) | 2632 ms | 284 ms |
+| Arranque en caliente | 138 ms | 58 ms |
+| RSS en Suscripciones, 12 s | 224 MB | 171 MB |
+| RSS reproduciendo 1080p60 en modo teatro, 30 s | | 387 MB |
 
-Stream Tube uses less than half the RAM of the browser, and it stays flat as you
-browse: thumbnails are kept at the size they're drawn and the ones you've scrolled
-past are freed. While playing, part of the memory is a read-ahead buffer that keeps
-seeking instant. Turn on *Settings → Player → Hardware decoding* to decode video on
-the GPU like the browser does. Results depend on the video, resolution and hardware.
+Reproduciendo el mismo vídeo 1080p60 a 2x (120 cuadros por segundo) en KWin sin
+pantalla a 60 Hz, con perfil limpio, de la 0.7.1 a la 0.8.0:
 
-## Screenshots
+| | 0.7.1 | 0.8.0 |
+|---|---|---|
+| CPU del proceso | 124–128 % | 50–52 % |
+| RSS | 349–370 MB | 313–330 MB |
+| Cuadros mostrados con otra ventana enfocada | ~28/s | 60/s (la frecuencia de la pantalla) |
+| La app entera redibujada por cuadro | sí (60/s) | no (0/s) |
 
-<table>
-  <tr>
-    <td><img src="docs/screenshots/live.png" alt="Live stream with live chat"></td>
-    <td><img src="docs/screenshots/search.png" alt="Search results"></td>
-  </tr>
-  <tr>
-    <td align="center">Live streams with chat</td>
-    <td align="center">Search</td>
-  </tr>
-  <tr>
-    <td><img src="docs/screenshots/settings.png" alt="General settings"></td>
-    <td><img src="docs/screenshots/sponsorblock.png" alt="SponsorBlock settings"></td>
-  </tr>
-  <tr>
-    <td align="center">Settings</td>
-    <td align="center">SponsorBlock and DeArrow</td>
-  </tr>
-  <tr>
-    <td colspan="2" align="center"><img src="docs/screenshots/stats.png" alt="Stats for nerds" width="60%"><br>Stats for nerds</td>
-  </tr>
-</table>
+## Instalar desde un release
 
-## Install
-
-Get the latest build from the [Releases page](https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop/releases).
-This is an early alpha, so expect rough edges.
-
-**Windows 10/11 (64-bit)**: run `StreamTube-<version>-setup.exe`. It installs for
-your user only, so no administrator prompt, and the app updates itself when a new
-release comes out (*Settings → About*).
-To run it without installing, unzip `StreamTube-<version>-windows-x64.zip` and run
-`streamtube.exe`. It doesn't need the Visual C++ runtime.
-Older PCs whose graphics driver has no Vulkan support (for example Intel HD 4000)
-work too: the app carries its own Vulkan loader for libmpv and uses it only when
-Windows doesn't have one.
-
-**Debian, Ubuntu, Mint**: install the `.deb`. This also installs libmpv:
+Cada [release](https://github.com/SSParzival/cachytube/releases) trae
+`cachytube-<versión>-linux-x86_64-v3.tar.gz`, compilado para x86-64-v3 (AVX2, Intel
+Haswell / AMD Zen o más nuevos):
 
 ```sh
-sudo apt install ./streamtube_0.7.1-alpha_amd64.deb
+sudo pacman -S --needed mpv
+tar xf cachytube-*-linux-x86_64-v3.tar.gz && cd cachytube-*/
+sh packaging/linux/install.sh
 ```
 
-**Fedora, openSUSE**: install the `.rpm`:
+Ajustes → Updates busca los releases de este fork (o al arrancar, con
+"Check for updates at startup" activado).
+
+## Compilar e instalar
 
 ```sh
-sudo dnf install ./streamtube-0.7.1-alpha.x86_64.rpm
+sudo pacman -S --needed rust clang mold mpv nodejs npm
+sudo pacman -S --needed yt-dlp ffmpeg   # opcional: descargas por encima de 360p
+npm run build          # cargo build --release
+npm run install-app    # binario en ~/.local/bin, menú y acceso directo en el escritorio
+npm test               # cargo test
 ```
 
-**Any Linux (x86_64), nothing to install**: download the AppImage, make it executable
-and run it. libmpv is inside, so video plays without installing anything else:
+`npm run install-app` deja `Cachytube.desktop` en la carpeta del escritorio
+(`xdg-user-dir DESKTOP`) y copia el icono al tema activo (`Sweet-Purple-Filled`) con el
+mismo formato que los demás lanzadores: placa AMOLED, borde con el degradado de la
+bandera y el glifo en el mismo degradado. Para quitarlo: `sh packaging/linux/install.sh --uninstall`.
 
-```sh
-chmod +x StreamTube-0.7.1-alpha-x86_64.AppImage
-./StreamTube-0.7.1-alpha-x86_64.AppImage
-```
+## Datos
 
-**Other Linux (x86_64), installed for your user**: unpack `StreamTube-<version>-linux-x86_64.tar.gz` and run
-`./install.sh`. It puts the app in `~/.local/bin` and adds a menu entry.
-Video plays through libmpv, so install it if you don't have it:
+`~/.local/share/Cachytube/` (base de datos `streamtube.db` y `settings.json`).
+`STREAMTUBE_DATA_DIR=/otra/ruta` arranca con un perfil aparte.
 
-```sh
-sudo apt install libmpv2      # Debian 12+, Ubuntu 24.04+ (Ubuntu 22.04: libmpv1)
-sudo dnf install mpv-libs     # Fedora
-sudo pacman -S mpv            # Arch
-```
-
-**macOS (Apple Silicon), unofficial.** A community build is published separately
-on the Releases page as *macOS … (UNOFFICIAL community build)*. It is built from the
-[`community/macos-apple-silicon`](https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop/tree/community/macos-apple-silicon)
-branch, contributed by [William Wessex](https://github.com/wwessex). It is **not
-made or tested by the maintainer** and isn't supported: use it at your own risk.
-It needs `brew install mpv`, and since it isn't notarised, macOS will warn before
-opening it.
-
-Downloads above 360p need yt-dlp and FFmpeg. The app offers to fetch both the first
-time you need them, on Windows and Linux, or get them any time from *Settings → Downloads*.
-You can also install them with your package manager instead.
-
-### Verifying a download
-
-Every file on a release is built by the public [Release workflow](.github/workflows/release.yml)
-on GitHub's runners. Each release lists the files' SHA-256 checksums in `SHA256SUMS.txt`,
-and each file has a signed build provenance attestation that ties it to the workflow
-run that built it. With the [GitHub CLI](https://cli.github.com):
-
-```sh
-gh attestation verify StreamTube-0.7.1-alpha-setup.exe --repo Avaneesh-Inamdar/Stream-Tube-Desktop
-```
-
-Releases are immutable once published, so their files can't be swapped afterwards.
-The in-app updater also checks the installer's SHA-256 before running it.
-
-## Building
-
-You need:
-
-- **Rust 1.85 or newer** (the crate uses the 2024 edition). Get it from [rustup.rs](https://rustup.rs).
-- **libmpv** — download a `mpv-dev-x86_64` archive from
-  [shinchiro's mpv builds](https://github.com/shinchiro/mpv-winbuild-cmake/releases)
-  and put `libmpv-2.dll` in `third_party/mpv/`. It isn't in the repo because it's over 100 MB.
-- **yt-dlp** (optional, recommended) — on your `PATH`, or point to it in
-  *Settings → Backend & network*. It's used for downloads and as a fallback when
-  the built-in extractor can't get a stream.
-
-Then:
-
-```powershell
-git clone https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop.git
-cd Stream-Tube-Desktop
-cargo build --release
-```
-
-The executable ends up at `target\release\streamtube.exe`. To run it somewhere
-else, copy `libmpv-2.dll` next to it.
-
-To build the installer, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and run:
-
-```powershell
-ISCC.exe /DAppVersion=0.7.1-alpha installer\streamtube.iss
-```
-
-It lands in `dist\`. On Linux, install the packages listed in
-[`.github/workflows/linux.yml`](.github/workflows/linux.yml) and run `cargo build --release`.
-
-## Where things are stored
-
-History and subscriptions go in `%APPDATA%\StreamTube\streamtube.db` on
-Windows and `~/.local/share/StreamTube/streamtube.db` on Linux. Settings (content
-filters, SponsorBlock choices and everything else) are kept in `settings.json` in the
-same folder, so they survive updates and signing out. If the database is ever
-damaged, it is rebuilt from what can still be read at the next start, and the
-damaged file is kept beside it. Set `STREAMTUBE_DATA_DIR` to keep everything
-somewhere else (for example a portable copy).
-If you used the app back when it was called Ferrotube, your old data is moved
-over automatically on first launch.
-
-## Project layout
+## Estructura
 
 ```
 src/
-  api/       Innertube client, stream extraction, sign-in, SponsorBlock/DeArrow/RYD
-  player/    libmpv binding, playback controller, player UI, local stream proxy
-  ui/        app shell, pages (home, watch, shorts, settings, ...), cards, PiP window
-  feed.rs    local subscription feed
-  import.rs  Takeout / NewPipe / FreeTube / OPML import
-  store.rs   SQLite storage
+  api/       cliente Innertube, extracción de streams, inicio de sesión, SponsorBlock/DeArrow/RYD
+  player/    binding de libmpv, controlador, interfaz del reproductor, proxy local
+  ui/        ventana, páginas, tarjetas, PiP; paleta y tests del tema en ui/mod.rs
+  feed.rs    feed local de suscripciones
+  import.rs  importación Takeout / NewPipe / FreeTube / OPML
+  store.rs   SQLite y ajustes
 ```
 
-## Known issues
+## Problemas conocidos
 
-- YouTube sometimes answers with "Sign in to confirm you're not a bot". When that
-  happens, signing in inside the app or updating yt-dlp usually fixes it.
-- Windows is the main platform. The Linux build is new and less tested; macOS isn't built yet.
+YouTube a veces responde "Sign in to confirm you're not a bot". Iniciar sesión en la
+app o actualizar yt-dlp suele resolverlo.
 
-## Contributing
+## Créditos y licencia
 
-Pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for how to build,
-what makes a PR easy to merge, and what won't be accepted.
-
-## Credits
-
-Stream Tube leans on a lot of other people's work:
-[mpv](https://mpv.io), [yt-dlp](https://github.com/yt-dlp/yt-dlp),
-[SponsorBlock](https://sponsor.ajay.app), [DeArrow](https://dearrow.ajay.app),
-[Return YouTube Dislike](https://returnyoutubedislike.com),
-[GPUI](https://www.gpui.rs), [FFmpeg](https://ffmpeg.org) and the annotation archive saved by
+Basado en Stream Tube de Avaneesh Inamdar. Usa [mpv](https://mpv.io),
+[yt-dlp](https://github.com/yt-dlp/yt-dlp), [SponsorBlock](https://sponsor.ajay.app),
+[DeArrow](https://dearrow.ajay.app), [Return YouTube Dislike](https://returnyoutubedislike.com),
+[GPUI](https://www.gpui.rs), [FFmpeg](https://ffmpeg.org) y el archivo de anotaciones de
 [Archive Team](https://wiki.archiveteam.org/index.php/YouTube/Annotations).
-
-It's an independent project and isn't affiliated with or endorsed by YouTube or Google.
-
-## License
+No tiene relación con YouTube ni Google.
 
 [MIT](LICENSE)

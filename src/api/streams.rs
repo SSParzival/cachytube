@@ -341,14 +341,9 @@ fn hls_client(video_id: &str, c: HlsClient) -> Result<StreamInfo> {
     info.audio = audio;
     info.hls_only = true;
     info.source = c.source;
-    if !info.is_live && !master_text.is_empty() {
-        let audio_pick = hls_audio_choice(&info, None);
-        crate::player::proxy::cache_and_prewarm_hls(
-            &hls,
-            master_text,
-            s.default_quality,
-            audio_pick.as_deref(),
-        );
+    if !info.is_live {
+        // mpv's first request, and the player's opening prefetch, read it from memory
+        crate::player::proxy::cache_playlist(&hls, master_text);
     }
     Ok(info)
 }

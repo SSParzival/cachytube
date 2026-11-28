@@ -200,15 +200,13 @@ impl Render for PlayerView {
                 canvas(
                     move |bounds, _, _| {
                         if let Some(m) = &mpv {
-                            // Render at the video's own resolution (capped at 1080p): mpv then
-                            // only converts colors, and the GPU scales the image for display.
                             let (vw, vh) = (vsize.0 as f32, vsize.1 as f32);
+                            let aw = f32::from(bounds.size.width) * scale;
+                            let ah = f32::from(bounds.size.height) * scale;
                             if vw > 0.0 && vh > 0.0 {
-                                let k = (1920.0 / vw).min(1080.0 / vh).min(1.0);
-                                m.set_render_size((vw * k) as u32, (vh * k) as u32);
+                                let (w, h) = render_size(vw, vh, aw, ah);
+                                m.set_render_size(w, h);
                             } else {
-                                let aw = f32::from(bounds.size.width) * scale;
-                                let ah = f32::from(bounds.size.height) * scale;
                                 m.set_render_size((aw as u32).min(1280), (ah as u32).min(720));
                             }
                         }
@@ -1597,6 +1595,50 @@ impl PlayerView {
             .bottom(px(64.))
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(panel.relative().right_0().bottom_0())
+    }
+}
+
+/// The size mpv renders a `vw`x`vh` video at in a player `aw`x`ah` device pixels big:
+/// the video's own size (capped at 1080p), or smaller when the player shows it smaller.
+/// Every frame is converted, copied and uploaded, so pixels nobody sees cost CPU,
+/// memory and GPU time; the GPU scales the image for display.
+fn render_size(vw: f32, vh: f32, aw: f32, ah: f32) -> (u32, u32) {
+    let cap = (1920.0 / vw).min(1080.0 / vh).min(1.0);
+    // the frame is drawn contained, so the tighter side sets its scale
+    let need = (aw / (vw * cap)).min(ah / (vh * cap));
+    // in eighths, so resizing the window doesn't change the size every frame
+    let k = cap * ((need * 8.0).ceil() / 8.0).clamp(0.25, 1.0);
+    ((vw * k) as u32, (vh * k) as u32)
+}
+
+#[cfg(test)]
+mod render_size_tests {
+    use super::render_size;
+
+    #[test]
+    fn renders_at_the_shown_size_in_eighths() {
+        // fullscreen 1440p and a 4K window: the 1080p cap
+        assert_eq!(render_size(1920., 1080., 2560., 1440.), (1920, 1080));
+        assert_eq!(render_size(3840., 2160., 3840., 2160.), (1920, 1080));
+        // watch page: 1280x720 shown -> 6/8 of 1080p, the next eighth up
+        assert_eq!(render_size(1920., 1080., 1280., 720.), (1440, 810));
+        assert_eq!(render_size(1920., 1080., 1300., 731.), (1440, 810));
+        assert_eq!(render_size(1920., 1080., 1450., 816.), (1680, 945));
+        // letterboxed: a 4:3 player shows a 16:9 video by its width
+        assert_eq!(render_size(1920., 1080., 960., 960.), (960, 540));
+        // mini player: never below a quarter
+        assert_eq!(render_size(1920., 1080., 320., 180.), (480, 270));
+        // small videos are never scaled up
+        assert_eq!(render_size(640., 360., 2560., 1440.), (640, 360));
+        assert_eq!(render_size(640., 360., 320., 180.), (320, 180));
+    }
+
+    #[test]
+    fn small_resizes_keep_the_size() {
+        let at = |w: f32| render_size(1920., 1080., w, w * 9. / 16.);
+        assert_eq!(at(1210.), at(1300.));
+        assert_eq!(at(1210.), at(1440.));
+        assert_ne!(at(1440.), at(1441.));
     }
 }
 

@@ -1134,7 +1134,13 @@ impl Player {
         let s = store::settings_snapshot();
         let src = if info.hls_only {
             let audio = streams::hls_audio_choice(&info, self.audio_track.as_deref());
-            info.hls_url.as_deref().map(|u| crate::player::proxy::local_hls(u, self.quality, audio.as_deref()))
+            info.hls_url.as_deref().map(|u| {
+                // audio only: mpv reads no video segments
+                if !info.is_live && !self.audio_only {
+                    crate::player::proxy::prefetch_opening(u, self.quality, audio.as_deref(), start.unwrap_or(0.0));
+                }
+                crate::player::proxy::local_hls(u, self.quality, audio.as_deref())
+            })
         } else if info.is_live || (info.video.is_empty() && info.muxed.is_empty()) {
             info.hls_url.clone()
         } else {

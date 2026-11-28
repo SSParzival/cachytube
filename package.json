@@ -1,6 +1,6 @@
 {
   "name": "cachytube",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "private": true,
   "description": "YouTube client for CachyOS (Rust + GPUI + libmpv)",
   "scripts": {

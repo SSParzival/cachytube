@@ -5,7 +5,7 @@
 //! this proxy instead, which serves mpv's (possibly open-ended) ranges by
 //! fetching bounded chunks from YouTube, like yt-dlp's chunked downloader.
 use parking_lot::Mutex;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::OnceLock;
@@ -16,84 +16,13 @@ const CHUNK: u64 = 8 << 20;
 
 const PLAYLIST_CACHE_CAP: usize = 48;
 const PLAYLIST_CACHE_TTL: Duration = Duration::from_secs(4 * 3600);
-const SEGMENT_CACHE_MAX_BYTES: usize = 8 << 20; // strictly bounded 8 MiB single-use prewarm pool
-const SEGMENT_MAX_ITEM_BYTES: usize = 3 << 20;
-const SEGMENT_CACHE_TTL: Duration = Duration::from_secs(120);
-
 struct CachedPlaylist {
     text: String,
     at: Instant,
 }
 
-struct CachedSegment {
-    content_type: String,
-    data: Vec<u8>,
-    at: Instant,
-}
-
-#[derive(Default)]
-struct SegmentCache {
-    map: HashMap<String, CachedSegment>,
-    order: VecDeque<String>,
-    total_bytes: usize,
-}
-
-impl SegmentCache {
-    fn insert(&mut self, url: String, content_type: String, data: Vec<u8>) {
-        if data.is_empty() || data.len() > SEGMENT_MAX_ITEM_BYTES {
-            return;
-        }
-        self.prune_expired();
-        if let Some(old) = self.map.remove(&url) {
-            self.total_bytes = self.total_bytes.saturating_sub(old.data.len());
-        }
-        while self.total_bytes + data.len() > SEGMENT_CACHE_MAX_BYTES {
-            let Some(oldest) = self.order.pop_front() else {
-                self.map.clear();
-                self.total_bytes = 0;
-                break;
-            };
-            if let Some(evicted) = self.map.remove(&oldest) {
-                self.total_bytes = self.total_bytes.saturating_sub(evicted.data.len());
-            }
-        }
-        self.total_bytes += data.len();
-        self.order.push_back(url.clone());
-        self.map.insert(url, CachedSegment { content_type, data, at: Instant::now() });
-    }
-
-    fn take(&mut self, url: &str) -> Option<(String, Vec<u8>)> {
-        let seg = self.map.remove(url)?;
-        self.total_bytes = self.total_bytes.saturating_sub(seg.data.len());
-        if seg.at.elapsed() > SEGMENT_CACHE_TTL {
-            return None;
-        }
-        Some((seg.content_type, seg.data))
-    }
-
-    fn prune_expired(&mut self) {
-        let expired: Vec<String> = self
-            .map
-            .iter()
-            .filter(|(_, v)| v.at.elapsed() > SEGMENT_CACHE_TTL)
-            .map(|(k, _)| k.clone())
-            .collect();
-        for k in expired {
-            if let Some(v) = self.map.remove(&k) {
-                self.total_bytes = self.total_bytes.saturating_sub(v.data.len());
-            }
-        }
-        self.order.retain(|k| self.map.contains_key(k));
-    }
-}
-
 fn playlist_cache() -> &'static Mutex<HashMap<String, CachedPlaylist>> {
     static C: OnceLock<Mutex<HashMap<String, CachedPlaylist>>> = OnceLock::new();
-    C.get_or_init(Default::default)
-}
-
-fn segment_cache() -> &'static Mutex<SegmentCache> {
-    static C: OnceLock<Mutex<SegmentCache>> = OnceLock::new();
     C.get_or_init(Default::default)
 }
 
@@ -175,129 +104,187 @@ fn pick_master_urls(text: &str, max_height: u32, audio_name: Option<&str>) -> (O
     (Some((*uri).to_string()), audio_uri)
 }
 
-/// Extracts the initialization map URI (if any) and the first media segment URI from an HLS media playlist.
-fn first_media_uris(media_playlist: &str) -> Vec<String> {
-    let mut out = Vec::with_capacity(2);
-    for raw in media_playlist.lines() {
-        let line = raw.trim();
-        if line.is_empty() {
-            continue;
+// ---- opening prefetch ----------------------------------------------------
+// mpv opens an HLS video one request at a time: the rendition playlists, then
+// the init section and first segments of each rendition, each a fresh round
+// trip to YouTube. For the video being opened, the proxy fetches those in
+// parallel as soon as it loads, and mpv's requests wait for (or take) the copies.
+
+/// A prefetched response body and its content type.
+type Body = (Vec<u8>, String);
+
+enum Slot {
+    Pending,
+    Ready(Body),
+    Failed,
+}
+
+#[derive(Default)]
+struct Opening {
+    /// bumps with every load so late downloads for the previous one are dropped
+    generation: u64,
+    slots: HashMap<String, Slot>,
+    bytes: usize,
+}
+
+static OPENING: Mutex<Option<Opening>> = Mutex::new(None);
+static OPENING_READY: parking_lot::Condvar = parking_lot::Condvar::new();
+/// segments fetched per rendition from the start position
+const OPENING_SEGMENTS: usize = 3;
+/// what the copies hold at most; each one is freed when mpv takes it
+const OPENING_LIMIT: usize = 32 << 20;
+/// how long copies mpv never asked for (it seeked away, the video was left) are kept
+const OPENING_KEEP: Duration = Duration::from_secs(60);
+/// how long mpv's request waits for a copy that is still downloading
+const OPENING_WAIT: Duration = Duration::from_secs(12);
+
+/// Starts fetching what mpv asks for first when it opens `master_url` at `start` seconds.
+pub fn prefetch_opening(master_url: &str, max_height: u32, audio: Option<&str>, start: f64) {
+    let generation = {
+        let mut o = OPENING.lock();
+        let o = o.get_or_insert_with(Opening::default);
+        o.generation += 1;
+        o.slots.clear();
+        o.bytes = 0;
+        o.generation
+    };
+    OPENING_READY.notify_all();
+    let (master_url, audio) = (master_url.to_owned(), audio.map(str::to_owned));
+    let _ = std::thread::Builder::new().name("hls-opening".into()).spawn(move || {
+        let master = playlist_cache_get(&master_url).or_else(|| {
+            let text = String::from_utf8(fetch_bytes(&master_url)?.0).ok()?;
+            cache_playlist(&master_url, text.clone());
+            Some(text)
+        });
+        let (video, audio) = master.map(|m| pick_master_urls(&m, max_height, audio.as_deref())).unwrap_or_default();
+        for url in [video, audio].into_iter().flatten() {
+            if claim(generation, &url) {
+                std::thread::spawn(move || prefetch_rendition(generation, &url, start));
+            }
         }
-        if line.starts_with("#EXT-X-MAP") {
-            if let Some(u) = hls_attr(line, "URI") {
-                if !out.contains(&u) {
-                    out.push(u);
+        std::thread::sleep(OPENING_KEEP);
+        let mut o = OPENING.lock();
+        if let Some(o) = o.as_mut().filter(|o| o.generation == generation) {
+            o.slots.retain(|_, slot| matches!(slot, Slot::Pending));
+            o.bytes = 0;
+        }
+    });
+}
+
+/// One rendition's playlist, then its init section and opening segments.
+fn prefetch_rendition(generation: u64, url: &str, start: f64) {
+    let body = fetch_bytes(url);
+    // byte-range playlists share one file and live ones change: leave those to mpv
+    let media = body
+        .as_ref()
+        .and_then(|(b, _)| std::str::from_utf8(b).ok())
+        .filter(|t| t.contains("#EXT-X-ENDLIST") && !t.contains("#EXT-X-BYTERANGE"))
+        .map(|t| opening_media(t, start))
+        .unwrap_or_default();
+    finish(generation, url, body);
+    for media in media {
+        if claim(generation, &media) {
+            std::thread::spawn(move || {
+                let body = fetch_bytes(&media);
+                finish(generation, &media, body);
+            });
+        }
+    }
+}
+
+/// The init section and the segments mpv plays first from `start` seconds, in
+/// order. Opening a stream reads its first segment to learn the format, also
+/// when playback then starts further in, so that one is always included.
+fn opening_media(text: &str, start: f64) -> Vec<String> {
+    let mut out = Vec::new();
+    let (mut segments, mut first, mut at, mut duration) = (0, true, 0.0, 0.0);
+    for line in text.lines().map(str::trim) {
+        if line.starts_with("#EXT-X-MAP:") {
+            out.extend(hls_attr(line, "URI"));
+        } else if let Some(d) = line.strip_prefix("#EXTINF:") {
+            duration = d.split(',').next().and_then(|d| d.trim().parse::<f64>().ok()).unwrap_or(0.0);
+        } else if !line.is_empty() && !line.starts_with('#') {
+            at += duration;
+            if at <= start {
+                if std::mem::take(&mut first) {
+                    out.push(line.to_owned());
                 }
+                continue;
             }
-        } else if !line.starts_with('#') {
-            if !out.contains(&line.to_string()) {
-                out.push(line.to_string());
+            first = false;
+            out.push(line.to_owned());
+            segments += 1;
+            if segments == OPENING_SEGMENTS {
+                break;
             }
-            break;
         }
     }
     out
 }
 
-fn fetch_segment_for_prewarm(url: &str) {
-    if segment_cache().lock().map.contains_key(url) {
-        return;
+fn claim(generation: u64, url: &str) -> bool {
+    let mut o = OPENING.lock();
+    let Some(o) = o.as_mut().filter(|o| o.generation == generation && o.bytes < OPENING_LIMIT) else { return false };
+    if o.slots.contains_key(url) {
+        return false;
     }
-    if let Ok(mut r) = agent().get(url).header("User-Agent", crate::api::http::BROWSER_UA).call() {
-        if r.status().as_u16() < 400 {
-            let ct = r
-                .headers()
-                .get("content-type")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("application/octet-stream")
-                .to_string();
-            let mut data = Vec::new();
-            if r.body_mut()
-                .with_config()
-                .limit(SEGMENT_MAX_ITEM_BYTES as u64)
-                .reader()
-                .read_to_end(&mut data)
-                .is_ok()
-                && !data.is_empty()
-            {
-                segment_cache().lock().insert(url.to_string(), ct, data);
+    o.slots.insert(url.to_owned(), Slot::Pending);
+    true
+}
+
+fn finish(generation: u64, url: &str, body: Option<Body>) {
+    let mut o = OPENING.lock();
+    if let Some(o) = o.as_mut().filter(|o| o.generation == generation) {
+        let slot = match body {
+            Some(b) if o.bytes + b.0.len() <= OPENING_LIMIT => {
+                o.bytes += b.0.len();
+                Slot::Ready(b)
+            }
+            _ => Slot::Failed,
+        };
+        o.slots.insert(url.to_owned(), slot);
+    }
+    drop(o);
+    OPENING_READY.notify_all();
+}
+
+/// The prefetched body of `url`, waiting while its download is still running.
+/// Each copy is handed out once: later requests (seeks back) go upstream.
+fn take_opening(url: &str) -> Option<Body> {
+    let deadline = Instant::now() + OPENING_WAIT;
+    let mut o = OPENING.lock();
+    loop {
+        let state = o.as_mut()?;
+        match state.slots.get(url)? {
+            Slot::Pending => {}
+            Slot::Failed => return None,
+            Slot::Ready(_) => {
+                let Some(Slot::Ready(body)) = state.slots.remove(url) else { return None };
+                state.bytes = state.bytes.saturating_sub(body.0.len());
+                return Some(body);
             }
         }
+        if OPENING_READY.wait_until(&mut o, deadline).timed_out() {
+            return None;
+        }
     }
 }
 
-struct PrewarmPool {
-    queue: Mutex<(VecDeque<String>, std::collections::HashSet<String>)>,
-    cv: parking_lot::Condvar,
-}
-
-fn prewarm_pool() -> &'static PrewarmPool {
-    static POOL: OnceLock<PrewarmPool> = OnceLock::new();
-    POOL.get_or_init(|| PrewarmPool {
-        queue: Mutex::new((VecDeque::new(), std::collections::HashSet::new())),
-        cv: parking_lot::Condvar::new(),
-    })
-}
-
-fn ensure_prewarm_workers() {
-    static STARTED: std::sync::Once = std::sync::Once::new();
-    STARTED.call_once(|| {
-        const WORKERS: usize = 2;
-        for idx in 0..WORKERS {
-            let _ = std::thread::Builder::new()
-                .name(format!("hls-prewarm-{idx}"))
-                .spawn(|| {
-                    let pool = prewarm_pool();
-                    loop {
-                        let pl_url = {
-                            let mut q = pool.queue.lock();
-                            while q.0.is_empty() {
-                                pool.cv.wait(&mut q);
-                            }
-                            q.0.pop_front().unwrap()
-                        };
-                        if playlist_cache_get(&pl_url).is_none() {
-                            if let Ok(mut r) = agent().get(&pl_url).header("User-Agent", crate::api::http::BROWSER_UA).call() {
-                                if r.status().as_u16() < 400 {
-                                    if let Ok(text) = r.body_mut().with_config().limit(8 << 20).read_to_string() {
-                                        let segs = first_media_uris(&text);
-                                        cache_playlist(&pl_url, text);
-                                        for seg in segs {
-                                            fetch_segment_for_prewarm(&seg);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        pool.queue.lock().1.remove(&pl_url);
-                    }
-                });
+fn fetch_bytes(url: &str) -> Option<Body> {
+    for attempt in 0..3u64 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(300 * attempt));
         }
-    });
-}
-
-/// Stores the already-fetched master playlist in memory and pre-warms the selected
-/// video & audio media playlists plus their initial segment on a bounded 2-worker pool.
-pub fn cache_and_prewarm_hls(master_url: &str, master_text: String, max_height: u32, audio_name: Option<&str>) {
-    let (vid_pl, aud_pl) = pick_master_urls(&master_text, max_height, audio_name);
-    cache_playlist(master_url, master_text);
-    ensure_prewarm_workers();
-    let pool = prewarm_pool();
-    let mut q = pool.queue.lock();
-    for pl_url in [vid_pl, aud_pl].into_iter().flatten() {
-        if playlist_cache_get(&pl_url).is_some() || q.1.contains(&pl_url) {
+        let Ok(mut r) = agent().get(url).header("User-Agent", crate::api::http::BROWSER_UA).call() else { continue };
+        if r.status().as_u16() >= 400 {
             continue;
         }
-        // Keep queue small so rapid hovering never builds a backlog.
-        if q.0.len() >= 8 {
-            if let Some(old) = q.0.pop_front() {
-                q.1.remove(&old);
-            }
+        let mime = r.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream").to_owned();
+        if let Ok(body) = r.body_mut().with_config().limit(OPENING_LIMIT as u64).read_to_vec() {
+            return Some((body, mime));
         }
-        q.1.insert(pl_url.clone());
-        q.0.push_back(pl_url);
-        pool.cv.notify_one();
     }
+    None
 }
 
 struct Entry {
@@ -543,7 +530,8 @@ fn rewrite_playlist(p: &Proxy, text: &str, max_height: u32) -> String {
 fn serve_playlist(conn: &mut TcpStream, p: &Proxy, url: &str, max_height: u32, audio: Option<&str>, keep_alive: bool) -> std::io::Result<bool> {
     let mut text = playlist_cache_get(url);
     if text.is_none() {
-        for attempt in 0..3u64 {
+        text = take_opening(url).and_then(|(body, _)| String::from_utf8(body).ok());
+        for attempt in (0..3u64).take_while(|_| text.is_none()) {
             if let Ok(mut r) = agent().get(url).header("User-Agent", crate::api::http::BROWSER_UA).call() {
                 if r.status().as_u16() < 400 {
                     text = r.body_mut().with_config().limit(16 << 20).read_to_string().ok();
@@ -576,9 +564,9 @@ fn serve_playlist(conn: &mut TcpStream, p: &Proxy, url: &str, max_height: u32, a
 
 /// Plain pass-through (HLS segments): forwards the request and streams the reply.
 fn serve_pass(conn: &mut TcpStream, url: &str, range: Option<(u64, Option<u64>)>, head_only: bool, keep_alive: bool) -> std::io::Result<bool> {
-    // Serve directly from single-use prewarmed segment cache on full GET (frees RAM immediately).
-    if range.is_none() && !head_only {
-        if let Some((ct, data)) = segment_cache().lock().take(url) {
+    // A copy the opening prefetch fetched is served from memory and freed.
+    if matches!(range, None | Some((0, None))) && !head_only {
+        if let Some((data, ct)) = take_opening(url) {
             let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
             let head = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n",
@@ -590,32 +578,16 @@ fn serve_pass(conn: &mut TcpStream, url: &str, range: Option<(u64, Option<u64>)>
             return Ok(keep_alive);
         }
     }
-    let mut resp = None;
-    for attempt in 0..3u64 {
-        let mut req = agent().get(url).header("User-Agent", crate::api::http::BROWSER_UA);
-        let rg;
-        if let Some((a, b)) = range {
-            rg = match b {
-                Some(b) => format!("bytes={a}-{b}"),
-                None => format!("bytes={a}-"),
-            };
-            req = req.header("Range", &rg);
-        }
-        match req.call() {
-            Ok(r) if r.status().as_u16() < 400 => {
-                resp = Some(r);
-                break;
-            }
-            _ => std::thread::sleep(std::time::Duration::from_millis(300 * (attempt + 1))),
-        }
-    }
-    let Some(r) = resp else {
+    let Some(r) = open_pass(url, range) else {
         conn.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
         return Ok(false);
     };
     let status = r.status().as_u16();
     let hdr = |k: &str| r.headers().get(k).and_then(|v| v.to_str().ok()).map(str::to_string);
     let content_len = hdr("content-length");
+    // where a resumed request has to end: YouTube refuses open-ended ranges
+    let (start, end) = range.unwrap_or((0, None));
+    let end = end.or_else(|| content_len.as_deref()?.parse::<u64>().ok().filter(|l| *l > 0).map(|l| start + l - 1));
     let can_keep = keep_alive && content_len.is_some();
     let conn_hdr = if can_keep { "keep-alive" } else { "close" };
     let mut head = format!(
@@ -636,9 +608,64 @@ fn serve_pass(conn: &mut TcpStream, url: &str, range: Option<(u64, Option<u64>)>
         return Ok(can_keep);
     }
     let mut body = r.into_body().into_reader();
-    std::io::copy(&mut body, conn)?;
+    let (mut sent, mut resumes) = (0u64, 0);
+    let mut buf = [0; 32 * 1024];
+    loop {
+        let n = match body.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            // The upstream read failed part-way (a reset, a network blip). A
+            // cut-off segment corrupts the picture until the video is reloaded,
+            // so carry on from the same byte with a new bounded request.
+            Err(e) => {
+                if crate::perf::on() {
+                    eprintln!("[proxy] segment read error after {sent} bytes: {e}");
+                }
+                resumes += 1;
+                if resumes > 5 {
+                    return Err(e);
+                }
+                let Some(r) = open_pass(url, Some((start + sent, end))) else { return Err(e) };
+                let whole = r.status().as_u16() == 200;
+                body = r.into_body().into_reader();
+                if whole {
+                    // the server ignored the range: skip what mpv already has
+                    let skip = start + sent;
+                    if std::io::copy(&mut (&mut body).take(skip), &mut std::io::sink())? < skip {
+                        return Err(e);
+                    }
+                }
+                continue;
+            }
+        };
+        conn.write_all(&buf[..n])?;
+        sent += n as u64;
+    }
     conn.flush()?;
     Ok(can_keep)
+}
+
+/// Requests `url` (optionally a byte range), retrying a few times on errors.
+fn open_pass(url: &str, range: Option<(u64, Option<u64>)>) -> Option<ureq::http::Response<ureq::Body>> {
+    for attempt in 0..3u64 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(300 * attempt));
+        }
+        let mut req = agent().get(url).header("User-Agent", crate::api::http::BROWSER_UA);
+        if let Some((a, b)) = range {
+            let rg = match b {
+                Some(b) => format!("bytes={a}-{b}"),
+                None => format!("bytes={a}-"),
+            };
+            req = req.header("Range", rg);
+        }
+        match req.call() {
+            Ok(r) if r.status().as_u16() < 400 => return Some(r),
+            _ => continue,
+        }
+    }
+    None
 }
 
 fn agent() -> &'static ureq::Agent {
@@ -856,25 +883,82 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    #[::core::prelude::v1::test]
-    fn segment_cache_respects_budget_and_single_use() {
-        let mut cache = SegmentCache::default();
-        let big = vec![7u8; 2 << 20];
-        for i in 0..6 {
-            cache.insert(format!("https://example.test/seg-{i}"), "video/mp4".into(), big.clone());
-        }
-        assert!(cache.total_bytes <= SEGMENT_CACHE_MAX_BYTES);
-        // Oldest entries must have been evicted to stay under 8 MiB.
-        assert!(cache.take("https://example.test/seg-0").is_none());
-        let (ct, got) = cache.take("https://example.test/seg-5").expect("newest segment present");
-        assert_eq!(ct, "video/mp4");
-        assert_eq!(got.len(), 2 << 20);
-        // Single-use: freed immediately on take.
-        assert!(cache.take("https://example.test/seg-5").is_none());
+    /// Puts a ready copy of `url` in the current opening generation, as a finished download would.
+    fn put_opening(url: &str, body: &[u8]) {
+        let generation = OPENING.lock().get_or_insert_with(Opening::default).generation;
+        assert!(claim(generation, url));
+        finish(generation, url, Some((body.to_vec(), "video/mp4".into())));
     }
 
     #[::core::prelude::v1::test]
-    fn picks_master_variant_audio_and_first_media_uris() {
+    fn opening_copies_are_single_use_and_wait_for_downloads() {
+        put_opening("https://example.test/opening-ready.m4s", b"SEG");
+        let (body, mime) = take_opening("https://example.test/opening-ready.m4s").expect("ready copy");
+        assert_eq!((body.as_slice(), mime.as_str()), (&b"SEG"[..], "video/mp4"));
+        assert!(take_opening("https://example.test/opening-ready.m4s").is_none(), "freed once taken");
+        assert!(take_opening("https://example.test/opening-never-claimed.m4s").is_none());
+
+        // mpv's request waits for a download still running instead of fetching it again
+        let url = "https://example.test/opening-pending.m4s";
+        let generation = OPENING.lock().as_ref().unwrap().generation;
+        assert!(claim(generation, url));
+        assert!(!claim(generation, url), "one download per URL");
+        let waiter = std::thread::spawn(move || take_opening(url));
+        std::thread::sleep(Duration::from_millis(50));
+        finish(generation, url, Some((b"LATE".to_vec(), "video/mp4".into())));
+        assert_eq!(waiter.join().unwrap().map(|b| b.0), Some(b"LATE".to_vec()));
+
+        // a failed download sends mpv upstream at once; a stale generation's download is dropped
+        let failed = "https://example.test/opening-failed.m4s";
+        assert!(claim(generation, failed));
+        finish(generation, failed, None);
+        assert!(take_opening(failed).is_none());
+        finish(generation + 1000, "https://example.test/opening-stale.m4s", Some((b"OLD".to_vec(), "video/mp4".into())));
+        assert!(take_opening("https://example.test/opening-stale.m4s").is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn opening_copies_stay_within_the_limit() {
+        let generation = OPENING.lock().get_or_insert_with(Opening::default).generation;
+        let url = "https://example.test/opening-too-big.m4s";
+        assert!(claim(generation, url));
+        finish(generation, url, Some((vec![0; OPENING_LIMIT + 1], "video/mp4".into())));
+        assert!(take_opening(url).is_none(), "a copy over the limit is not kept");
+    }
+
+    #[::core::prelude::v1::test]
+    fn opening_media_takes_init_first_segment_and_those_from_the_start() {
+        let media = "\
+#EXTM3U
+#EXT-X-MAP:URI=\"https://cdn.test/init.mp4\"
+#EXTINF:5.0,
+https://cdn.test/seg0.m4s
+#EXTINF:5.0,
+https://cdn.test/seg1.m4s
+#EXTINF:5.0,
+https://cdn.test/seg2.m4s
+#EXTINF:5.0,
+https://cdn.test/seg3.m4s
+#EXTINF:5.0,
+https://cdn.test/seg4.m4s
+#EXTINF:5.0,
+https://cdn.test/seg5.m4s
+#EXT-X-ENDLIST
+";
+        let seg = |n: &[u8]| -> Vec<String> {
+            std::iter::once("https://cdn.test/init.mp4".to_string()).chain(n.iter().map(|i| format!("https://cdn.test/seg{i}.m4s"))).collect()
+        };
+        assert_eq!(opening_media(media, 0.0), seg(&[0, 1, 2]));
+        // resuming at 12 s: the first segment (format probe), then the one holding 12 s and the next two
+        assert_eq!(opening_media(media, 12.0), seg(&[0, 2, 3, 4]));
+        // a segment ending exactly at the start isn't played
+        assert_eq!(opening_media(media, 10.0), seg(&[0, 2, 3, 4]));
+        assert_eq!(opening_media(media, 28.0), seg(&[0, 5]), "past the end: only what exists");
+        assert!(opening_media("#EXTM3U\n#EXT-X-ENDLIST\n", 0.0).is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn picks_master_variant_and_audio() {
         let master = "\
 #EXTM3U
 #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a1\",NAME=\"English\",DEFAULT=YES,URI=\"https://cdn.test/en.m3u8\"
@@ -889,20 +973,6 @@ https://cdn.test/2160.m3u8
         let (v, a) = pick_master_urls(master, 1080, None);
         assert_eq!(v.as_deref(), Some("https://cdn.test/1080.m3u8"));
         assert_eq!(a.as_deref(), Some("https://cdn.test/es.m3u8"));
-
-        let media = "\
-#EXTM3U
-#EXT-X-MAP:URI=\"https://cdn.test/init.mp4\"
-#EXTINF:5.0,
-https://cdn.test/seg0.m4s
-#EXTINF:5.0,
-https://cdn.test/seg1.m4s
-#EXT-X-ENDLIST
-";
-        assert_eq!(
-            first_media_uris(media),
-            vec!["https://cdn.test/init.mp4".to_string(), "https://cdn.test/seg0.m4s".to_string()]
-        );
     }
 
     #[::core::prelude::v1::test]
@@ -923,7 +993,7 @@ https://cdn.test/seg1.m4s
         let media = format!("#EXTM3U\n#EXTINF:4.0,\n{seg_url}\n#EXT-X-ENDLIST\n");
         cache_playlist(master_url, master);
         cache_playlist(media_url, media);
-        segment_cache().lock().insert(seg_url.into(), "video/iso.segment".into(), b"FAKE_MP4_SEG".to_vec());
+        put_opening(seg_url, b"FAKE_MP4_SEG");
 
         let local_master = local_hls(master_url, 1080, None);
         let rest = local_master.strip_prefix("http://127.0.0.1:").expect("local proxy url");
@@ -974,13 +1044,13 @@ https://cdn.test/seg1.m4s
         let local_seg = media_body.lines().find(|l| l.starts_with("http://127.0.0.1:")).expect("rewritten seg url");
         let seg_path = local_seg.split_once(&format!(":{port}")).unwrap().1;
 
-        // Request 3 on the SAME TCP socket: prewarmed segment (served from memory and freed!)
+        // Request 3 on the SAME TCP socket: prefetched segment (served from memory and freed)
         let req3 = format!("GET {seg_path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
         stream.write_all(req3.as_bytes()).unwrap();
         let (h3, b3) = read_http_response(&mut reader);
         assert!(h3.starts_with("HTTP/1.1 200 OK"), "{h3}");
         assert_eq!(b3, b"FAKE_MP4_SEG");
-        assert!(segment_cache().lock().take(seg_url).is_none(), "single-use segment must be freed after serving");
+        assert!(take_opening(seg_url).is_none(), "single-use segment must be freed after serving");
     }
 }
 
@@ -1039,5 +1109,33 @@ mod range_prefetch_tests {
         assert_eq!(result.len() - body, total as usize);
         assert!(result[body..body + FIRST_CHUNK as usize].iter().all(|&b| b == b'a'));
         assert!(result.ends_with(b"end"));
+    }
+
+    #[test]
+    fn a_segment_cut_off_upstream_resumes_from_the_byte_it_reached() {
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let p = proxy().unwrap();
+        let url = format!("http://{}/seg", upstream.local_addr().unwrap());
+        let id = register(p, &url, None, PASS);
+        let server = std::thread::spawn(move || {
+            let (mut first, _) = upstream.accept().unwrap();
+            let req = request(&first);
+            assert!(!req.contains("range:"), "{req}");
+            // promise 10 bytes, send 5, then drop the connection
+            first.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nhello").unwrap();
+            drop(first);
+            let (mut second, _) = upstream.accept().unwrap();
+            let req = request(&second);
+            second.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 5\r\nConnection: close\r\n\r\nworld").unwrap();
+            req
+        });
+        let mut client = TcpStream::connect(("127.0.0.1", p.port)).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(client, "GET /p/{id} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+        let mut result = Vec::new();
+        client.read_to_end(&mut result).unwrap();
+        assert!(server.join().unwrap().contains("range: bytes=5-9"), "a bounded range from the byte reached");
+        assert!(result.starts_with(b"HTTP/1.1 200 OK"), "{}", String::from_utf8_lossy(&result));
+        assert!(result.ends_with(b"\r\n\r\nhelloworld"), "{}", String::from_utf8_lossy(&result));
     }
 }

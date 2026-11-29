@@ -195,8 +195,11 @@ pub fn visitor_data() -> Option<String> {
 const VISION_VERSION: &str = "1.02";
 const VISION_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 
-const IOS_VERSION: &str = "20.10.4";
-const IOS_UA: &str = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+const IOS_PRODUCER_VERSION: &str = "0.147.945";
+const IOS_PRODUCER_UA: &str = "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+
+const IOS_VERSION: &str = "21.26.4";
+const IOS_UA: &str = "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
 
 /// An Apple Innertube client whose player response carries a usable HLS manifest.
 struct HlsClient {
@@ -237,19 +240,37 @@ pub fn ios_hls_manifest(video_id: &str) -> Result<String> {
     ios(video_id)?.hls_url.ok_or_else(|| anyhow!("iOS: no HLS manifest"))
 }
 
-fn ios(video_id: &str) -> Result<StreamInfo> {
+fn ios_producer(video_id: &str) -> Result<StreamInfo> {
     hls_client(video_id, HlsClient {
-        label: "iOS",
+        label: "iOS Producer",
         source: "ios",
-        id: "5",
-        version: IOS_VERSION,
-        ua: IOS_UA,
+        id: "92",
+        version: IOS_PRODUCER_VERSION,
+        ua: IOS_PRODUCER_UA,
         client: json!({
-            "clientName": "IOS", "clientVersion": IOS_VERSION,
+            "clientName": "IOS_PRODUCER", "clientVersion": IOS_PRODUCER_VERSION,
             "deviceMake": "Apple", "deviceModel": "iPhone16,2",
             "osName": "iPhone", "osVersion": "18.3.2.22D82",
         }),
         visitor: false,
+    })
+}
+
+fn ios(video_id: &str) -> Result<StreamInfo> {
+    ios_producer(video_id).or_else(|_| {
+        hls_client(video_id, HlsClient {
+            label: "iOS",
+            source: "ios",
+            id: "5",
+            version: IOS_VERSION,
+            ua: IOS_UA,
+            client: json!({
+                "clientName": "IOS", "clientVersion": IOS_VERSION,
+                "deviceMake": "Apple", "deviceModel": "iPhone16,2",
+                "osName": "iPhone", "osVersion": "18.3.2.22D82",
+            }),
+            visitor: false,
+        })
     })
 }
 
@@ -335,7 +356,10 @@ fn hls_client(video_id: &str, c: HlsClient) -> Result<StreamInfo> {
     // adaptive URLs from this client need a PO token; only the HLS path is usable
     info.audio.clear();
     info.muxed.clear();
-    let (video, audio, master_text) = hls_variants(&hls).unwrap_or_default();
+    let (video, audio, master_text) = hls_variants(&hls)?;
+    if !master_text.contains("#EXTM3U") {
+        return Err(anyhow!("{label}: invalid HLS manifest"));
+    }
     info.video = video;
     // audio renditions (dubbed tracks): only names, the proxy picks the playlist
     info.audio = audio;
@@ -888,6 +912,73 @@ https://cdn.test/1080p60.m3u8
     }
 
     #[test]
+    fn pick_formats_avoids_hdr_respects_quality_and_builds_edl() {
+        let fmt = |h: u32, fps: u32, br: u64, codecs: &str, url: &str| StreamFormat {
+            url: url.into(),
+            mime: "video/mp4".into(),
+            codecs: codecs.into(),
+            bitrate: br,
+            width: h * 16 / 9,
+            height: h,
+            fps,
+            ..Default::default()
+        };
+        let aud = |lang: &str, def: bool, br: u64, codecs: &str, url: &str| StreamFormat {
+            url: url.into(),
+            mime: "audio/webm".into(),
+            codecs: codecs.into(),
+            bitrate: br,
+            audio_language: Some(lang.into()),
+            audio_default: def,
+            is_audio: true,
+            ..Default::default()
+        };
+        let info = StreamInfo {
+            video: vec![
+                fmt(2160, 60, 15_000_000, "av01.0.12M.08", "https://example.test/4k.mp4"),
+                fmt(1080, 60, 9_000_000, "vp09.02.51.10", "https://example.test/1080-hdr.webm"),
+                fmt(1080, 60, 4_000_000, "av01.0.08M.08", "https://example.test/1080-av1.mp4"),
+                fmt(720, 30, 2_000_000, "avc1.4d401f", "https://example.test/720.mp4"),
+            ],
+            audio: vec![
+                aud("English", false, 160_000, "opus", "https://example.test/en.webm"),
+                aud("Spanish", true, 128_000, "opus", "https://example.test/es.webm"),
+            ],
+            ..Default::default()
+        };
+        let (v, a) = pick_formats(&info, 1080, "av1", None);
+        assert_eq!(v.unwrap().url, "https://example.test/1080-av1.mp4", "SDR 1080p wins over HDR and 4K");
+        assert_eq!(a.unwrap().url, "https://example.test/es.webm", "default audio track wins");
+        let (_, a_en) = pick_formats(&info, 1080, "av1", Some("English"));
+        assert_eq!(a_en.unwrap().url, "https://example.test/en.webm");
+
+        let edl = mpv_source(v, a, 120).expect("edl source");
+        assert!(edl.starts_with("edl://!no_clip;!no_chapters;%"), "{edl}");
+        assert!(edl.contains(";!new_stream;!no_clip;!no_chapters;%"), "{edl}");
+        let audio_only = mpv_source(None, a, 120).expect("audio-only source");
+        assert_eq!(audio_only, "https://example.test/es.webm");
+    }
+
+    /// Each built-in client on its own for $VID: which ones still serve formats.
+    #[test]
+    #[ignore]
+    fn live_clients() {
+        let id = std::env::var("VID").unwrap_or_else(|_| "dQw4w9WgXcQ".into());
+        let show = |name: &str, f: &dyn Fn(&str) -> Result<StreamInfo>| {
+            let t = std::time::Instant::now();
+            match f(&id) {
+                Ok(i) => println!("{name}: ok in {:?} video={} audio={} muxed={} hls={} live={}", t.elapsed(), i.video.len(), i.audio.len(), i.muxed.len(), i.hls_url.is_some(), i.is_live),
+                Err(e) => println!("{name}: ERR in {:?} {e}", t.elapsed()),
+            }
+        };
+        show("visionos", &visionos);
+        show("ios", &ios);
+        show("android_vr", &android_vr);
+        show("yt-dlp", &ytdlp_streams);
+        show("resolve", &resolve);
+    }
+
+    #[test]
     #[ignore]
     fn live_streams() {
         let id = std::env::var("VID").unwrap_or_else(|_| "dQw4w9WgXcQ".into());
@@ -980,20 +1071,42 @@ mod ua_tests {
 
 #[cfg(test)]
 mod kids_tests {
-    /// A video made for kids (YouTube Kids) resolves and its HLS segments download.
+    /// A video made for kids (YouTube Kids) resolves (via iOS HLS or yt-dlp fallback)
+    /// and delivers real playable media bytes through the app's playback path.
     #[test]
     #[ignore]
     fn live_made_for_kids() {
         let info = super::resolve("e_04ZrNroTo").unwrap();
-        println!("source={} variants={} hls={}", info.source, info.video.len(), info.hls_url.is_some());
-        assert!(info.hls_only && !info.video.is_empty());
+        println!("source={} hls_only={} variants={} audio={} hls={}", info.source, info.hls_only, info.video.len(), info.audio.len(), info.hls_url.is_some());
+        assert!(!info.video.is_empty());
         let best = info.video.iter().max_by_key(|f| f.height).unwrap();
         assert!(best.height >= 720, "{}", best.height);
-        let pl = super::http::get_text(&best.url).unwrap();
-        let seg = pl.lines().find(|l| !l.is_empty() && !l.starts_with('#')).unwrap();
-        let bytes = super::http::get_bytes(seg, &[]).unwrap();
-        println!("first segment {} bytes", bytes.len());
-        assert!(bytes.len() > 100_000);
+        if info.hls_only {
+            let pl = super::http::get_text(&best.url).unwrap();
+            let seg = pl.lines().find(|l| !l.is_empty() && !l.starts_with('#')).unwrap();
+            let bytes = super::http::get_bytes(seg, &[]).unwrap();
+            println!("first HLS segment {} bytes", bytes.len());
+            assert!(bytes.len() > 100_000);
+        } else {
+            let (v, a) = super::pick_formats(&info, 1080, "av1", None);
+            let v = v.expect("video format");
+            assert!(a.is_some(), "audio format");
+            let local = crate::player::proxy::local_url(&v.url, v.content_length, &v.mime);
+            let rest = local.strip_prefix("http://127.0.0.1:").expect("local proxy url");
+            let (port_str, path) = rest.split_once('/').unwrap();
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", port_str.parse::<u16>().unwrap())).unwrap();
+            s.set_read_timeout(Some(std::time::Duration::from_secs(15))).unwrap();
+            use std::io::{Read, Write};
+            write!(s, "GET /{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-131071\r\nConnection: close\r\n\r\n").unwrap();
+            let mut resp = Vec::new();
+            s.read_to_end(&mut resp).unwrap();
+            let hdr_end = resp.windows(4).position(|w| w == b"\r\n\r\n").expect("HTTP headers");
+            let hdr = std::str::from_utf8(&resp[..hdr_end]).unwrap();
+            assert!(hdr.starts_with("HTTP/1.1 206"), "unexpected proxy reply: {hdr}");
+            let body_len = resp.len() - (hdr_end + 4);
+            println!("first proxied adaptive chunk {body_len} bytes");
+            assert_eq!(body_len, 131_072);
+        }
         // a regular video still goes through visionOS
         let regular = super::resolve("dQw4w9WgXcQ").unwrap();
         assert_eq!(regular.source, "visionos");

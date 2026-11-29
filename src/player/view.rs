@@ -200,6 +200,7 @@ impl Render for PlayerView {
                 canvas(
                     move |bounds, _, _| {
                         if let Some(m) = &mpv {
+                            m.frame_painted();
                             let (vw, vh) = (vsize.0 as f32, vsize.1 as f32);
                             let aw = f32::from(bounds.size.width) * scale;
                             let ah = f32::from(bounds.size.height) * scale;

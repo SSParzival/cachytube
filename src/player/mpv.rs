@@ -33,6 +33,14 @@ struct mpv_event_property {
 }
 
 #[repr(C)]
+struct mpv_event_log_message {
+    prefix: *const c_char,
+    #[allow(dead_code)] // C layout: only errors are requested
+    level: *const c_char,
+    text: *const c_char,
+}
+
+#[repr(C)]
 struct mpv_event_end_file {
     reason: c_int,
     error: c_int,
@@ -43,6 +51,8 @@ const MPV_FORMAT_FLAG: c_int = 3;
 const MPV_FORMAT_DOUBLE: c_int = 5;
 
 const EV_SHUTDOWN: c_int = 1;
+const EV_LOG_MESSAGE: c_int = 2;
+const EV_COMMAND_REPLY: c_int = 5;
 const EV_END_FILE: c_int = 7;
 const EV_FILE_LOADED: c_int = 8;
 const EV_PROPERTY_CHANGE: c_int = 22;
@@ -50,6 +60,7 @@ const EV_PLAYBACK_RESTART: c_int = 21;
 
 const RP_API_TYPE: c_int = 1;
 const RP_BLOCK_FOR_TARGET_TIME: c_int = 12;
+const RP_SKIP_RENDERING: c_int = 13;
 const RP_SW_SIZE: c_int = 17;
 const RP_SW_FORMAT: c_int = 18;
 const RP_SW_STRIDE: c_int = 19;
@@ -70,6 +81,7 @@ struct Fns {
     wakeup: unsafe extern "C" fn(*mut mpv_handle),
     free: unsafe extern "C" fn(*mut c_void),
     error_string: unsafe extern "C" fn(c_int) -> *const c_char,
+    request_log_messages: unsafe extern "C" fn(*mut mpv_handle, *const c_char) -> c_int,
     rc_create: unsafe extern "C" fn(*mut *mut mpv_render_context, *mut mpv_handle, *mut mpv_render_param) -> c_int,
     rc_set_update_callback:
         unsafe extern "C" fn(*mut mpv_render_context, Option<unsafe extern "C" fn(*mut c_void)>, *mut c_void),
@@ -133,6 +145,7 @@ fn lib() -> Result<&'static (Library, Fns)> {
                         wakeup: sym!("mpv_wakeup"),
                         free: sym!("mpv_free"),
                         error_string: sym!("mpv_error_string"),
+                        request_log_messages: sym!("mpv_request_log_messages"),
                         rc_create: sym!("mpv_render_context_create"),
                         rc_set_update_callback: sym!("mpv_render_context_set_update_callback"),
                         rc_update: sym!("mpv_render_context_update"),
@@ -196,6 +209,8 @@ pub enum MpvEvent {
     FileLoaded,
     PlaybackRestart,
     EndFile { eof: bool, error: Option<String> },
+    /// an async command mpv refused (bad arguments, nothing loaded...): its arguments and why
+    CommandFailed { args: Vec<String>, error: String },
     Prop(&'static str, PropValue),
     Frame,
     Shutdown,
@@ -239,7 +254,47 @@ pub struct VideoFrame {
     pub serial: u64,
 }
 
+/// Renders only frames the window can show. After a frame is handed over, the next one
+/// waits until the player paints again; a minimized or hidden window stops painting, so
+/// mpv's software render and the frame upload (most of the playback CPU) stop with it
+/// while audio keeps playing. Painting again redraws the frame that was skipped.
+struct FrameGate {
+    painted: AtomicBool,
+    skipped: AtomicBool,
+}
+
+impl FrameGate {
+    fn new() -> Self {
+        Self { painted: AtomicBool::new(true), skipped: AtomicBool::new(false) }
+    }
+
+    /// Render thread: whether to render this update. `skipped` is set before `painted` is
+    /// read, so a paint landing in between always sees it and asks for a redraw.
+    fn admit(&self, forced: bool) -> bool {
+        self.skipped.store(true, Ordering::SeqCst);
+        let painted = self.painted.swap(false, Ordering::SeqCst);
+        if forced || painted {
+            self.skipped.store(false, Ordering::SeqCst);
+            return true;
+        }
+        false
+    }
+
+    /// Render thread: restores the paint credit if a render failed before emitting a frame,
+    /// so subsequent updates are never blocked waiting for a paint that will not happen.
+    fn restore_painted(&self) {
+        self.painted.store(true, Ordering::SeqCst);
+    }
+
+    /// UI thread, on every paint: true when a frame was skipped and must be redrawn.
+    fn mark_painted(&self) -> bool {
+        self.painted.store(true, Ordering::SeqCst);
+        self.skipped.swap(false, Ordering::SeqCst)
+    }
+}
+
 struct RenderShared {
+    gate: FrameGate,
     wake: Mutex<bool>,
     cv: Condvar,
     target: Mutex<(u32, u32)>,
@@ -251,9 +306,14 @@ struct RenderShared {
     release: AtomicBool,
 }
 
+/// Arguments of async commands still waiting for mpv's reply, by reply id.
+type Pending = Mutex<std::collections::HashMap<u64, Vec<String>>>;
+
 pub struct Mpv {
     h: Arc<Handle>,
     render: Arc<RenderShared>,
+    pending: Arc<Pending>,
+    next_reply: AtomicU64,
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
@@ -276,19 +336,26 @@ impl Mpv {
                 return Err(anyhow!("mpv_create failed"));
             }
             for (k, v) in options {
-                let k = CString::new(*k)?;
-                let v = CString::new(*v)?;
-                (f.set_option_string)(h, k.as_ptr(), v.as_ptr());
+                let (ck, cv) = (CString::new(*k)?, CString::new(*v)?);
+                let rc = (f.set_option_string)(h, ck.as_ptr(), cv.as_ptr());
+                if rc < 0 {
+                    // the player still starts; the option's default is used instead
+                    eprintln!("[mpv] option {k}={v} rejected: {}", err_str(rc));
+                }
             }
             let rc = (f.initialize)(h);
             if rc < 0 {
+                (f.terminate_destroy)(h);
                 return Err(anyhow!("mpv_initialize failed: {}", err_str(rc)));
             }
+            // mpv's own errors (network, demuxer, decoder, audio output) reach stderr
+            (f.request_log_messages)(h, c"error".as_ptr());
             for (i, (name, fmt)) in OBSERVED.iter().enumerate() {
                 let n = CString::new(*name)?;
                 (f.observe_property)(h, i as u64, n.as_ptr(), *fmt);
             }
             let render = Arc::new(RenderShared {
+                gate: FrameGate::new(),
                 wake: Mutex::new(false),
                 cv: Condvar::new(),
                 target: Mutex::new((640, 360)),
@@ -313,7 +380,14 @@ impl Mpv {
             (f.rc_set_update_callback)(rctx, Some(on_render_update), Arc::as_ptr(&render) as *mut c_void);
 
             let handle = Arc::new(Handle(h));
-            let mpv = Arc::new(Mpv { h: handle.clone(), render: render.clone(), threads: Mutex::new(Vec::new()) });
+            let pending: Arc<Pending> = Arc::default();
+            let mpv = Arc::new(Mpv {
+                h: handle.clone(),
+                render: render.clone(),
+                pending: pending.clone(),
+                next_reply: AtomicU64::new(1),
+                threads: Mutex::new(Vec::new()),
+            });
 
             // event thread
             let ev_handle = handle.clone();
@@ -331,6 +405,17 @@ impl Mpv {
                         EV_SHUTDOWN => {
                             ev_cb(MpvEvent::Shutdown);
                             break;
+                        }
+                        EV_LOG_MESSAGE => {
+                            let m = &*(e.data as *const mpv_event_log_message);
+                            let text = |p: *const c_char| if p.is_null() { String::new() } else { CStr::from_ptr(p).to_string_lossy().into_owned() };
+                            eprintln!("[mpv] {}: {}", text(m.prefix), text(m.text).trim_end());
+                        }
+                        EV_COMMAND_REPLY => {
+                            let args = pending.lock().remove(&e.reply_userdata);
+                            if let (Some(args), true) = (args, e.error < 0) {
+                                ev_cb(MpvEvent::CommandFailed { args, error: err_str(e.error) });
+                            }
                         }
                         EV_FILE_LOADED => ev_cb(MpvEvent::FileLoaded),
                         EV_PLAYBACK_RESTART => ev_cb(MpvEvent::PlaybackRestart),
@@ -396,6 +481,22 @@ impl Mpv {
                     if flags & RENDER_UPDATE_FRAME == 0 && !forced {
                         continue;
                     }
+                    if !r.gate.admit(forced) {
+                        if flags & RENDER_UPDATE_FRAME != 0 {
+                            // Consume the frame without running libswscale: ignoring a pending
+                            // update stalls vo_libmpv (~300 ms timeouts) and causes A/V desync
+                            // while the window is minimized or occluded.
+                            let mut skip: c_int = 1;
+                            let mut no_block: c_int = 0;
+                            let mut params = [
+                                mpv_render_param { kind: RP_SKIP_RENDERING, data: &mut skip as *mut c_int as *mut c_void },
+                                mpv_render_param { kind: RP_BLOCK_FOR_TARGET_TIME, data: &mut no_block as *mut c_int as *mut c_void },
+                                mpv_render_param { kind: 0, data: std::ptr::null_mut() },
+                            ];
+                            let _ = (f.rc_render)(rc_ptr.0, params.as_mut_ptr());
+                        }
+                        continue;
+                    }
                     let (tw, th) = *r.target.lock();
                     // 16-pixel rows keep the stride a multiple of 64 bytes
                     let w = ((tw.max(16) + 15) / 16) * 16;
@@ -427,7 +528,10 @@ impl Mpv {
                             fmt = c"bgr0";
                             r.force.store(true, Ordering::Relaxed);
                             *r.wake.lock() = true;
+                        } else {
+                            eprintln!("[mpv] render failed: {}", err_str(rc));
                         }
+                        r.gate.restore_painted();
                         continue;
                     }
                     // SAFETY: mpv wrote all `bytes` bytes (h rows of `stride` bytes)
@@ -477,17 +581,32 @@ impl Mpv {
         self.render.cv.notify_one();
     }
 
+    /// Tells the render thread the player painted, so the next frame may be rendered.
+    pub fn frame_painted(&self) {
+        if self.render.gate.mark_painted() {
+            self.redraw();
+        }
+    }
+
     pub fn take_frame(&self) -> Option<VideoFrame> {
         self.render.frame.lock().take()
     }
 
+    /// Queues a command without waiting for mpv. Ok only means it was queued: mpv answers
+    /// later, and a command it refuses comes back as [`MpvEvent::CommandFailed`].
     pub fn command(&self, args: &[&str]) -> Result<()> {
         let (_, f) = lib()?;
         let cs: Vec<CString> = args.iter().map(|a| CString::new(*a).unwrap_or_default()).collect();
         let mut ptrs: Vec<*const c_char> = cs.iter().map(|c| c.as_ptr()).collect();
         ptrs.push(std::ptr::null());
-        let rc = unsafe { (f.command_async)(self.h.0, 0, ptrs.as_mut_ptr()) };
-        if rc < 0 { Err(anyhow!("mpv command {:?}: {}", args.first(), err_str(rc))) } else { Ok(()) }
+        let id = self.next_reply.fetch_add(1, Ordering::Relaxed);
+        self.pending.lock().insert(id, args.iter().map(|a| a.to_string()).collect());
+        let rc = unsafe { (f.command_async)(self.h.0, id, ptrs.as_mut_ptr()) };
+        if rc < 0 {
+            self.pending.lock().remove(&id);
+            return Err(anyhow!("mpv command {:?}: {}", args.first(), err_str(rc)));
+        }
+        Ok(())
     }
 
     pub fn command_sync(&self, args: &[&str]) -> Result<()> {
@@ -555,6 +674,18 @@ impl Mpv {
 
 impl Drop for Mpv {
     fn drop(&mut self) {
+        // 0) stop playback while the render thread still runs: a frame the VO is waiting to
+        //    flip gets consumed instead of stalling teardown for vo_libmpv's 200 ms timeout.
+        //    `stop` only queues the teardown, so wait (bounded) until the VO is gone.
+        if self.command_sync(&["stop"]).is_ok() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while std::time::Instant::now() < deadline
+                && !(self.get_string("idle-active").as_deref() == Some("yes")
+                    && self.get_string("vo-configured").as_deref() != Some("yes"))
+            {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
         self.render.stop.store(true, Ordering::Relaxed);
         {
             let mut w = self.render.wake.lock();
@@ -587,4 +718,210 @@ fn err_str(rc: c_int) -> String {
         .ok()
         .map(|(_, f)| unsafe { CStr::from_ptr((f.error_string)(rc)).to_string_lossy().into_owned() })
         .unwrap_or_else(|| rc.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FrameGate;
+
+    #[test]
+    fn frame_gate_renders_one_frame_per_paint() {
+        let g = FrameGate::new();
+        assert!(g.admit(false), "the first frame renders before any paint");
+        assert!(!g.admit(false), "no paint since: the next frame is skipped");
+        assert!(!g.admit(false));
+        assert!(g.mark_painted(), "a paint after a skip asks for a redraw");
+        assert!(g.admit(true), "the redraw renders");
+    }
+
+    #[test]
+    fn frame_gate_paint_without_skip_needs_no_redraw() {
+        let g = FrameGate::new();
+        assert!(g.admit(false));
+        assert!(!g.mark_painted(), "nothing was skipped");
+        assert!(g.admit(false), "painted: the next frame renders");
+    }
+
+    #[test]
+    fn frame_gate_forced_render_ignores_paint_state() {
+        let g = FrameGate::new();
+        assert!(g.admit(false));
+        assert!(g.admit(true), "resize/seek redraws render even without a paint");
+        assert!(!g.admit(false), "and still wait for the next paint");
+        assert!(g.mark_painted());
+    }
+
+    #[test]
+    fn frame_gate_hidden_window_skips_until_painted() {
+        let g = FrameGate::new();
+        assert!(g.admit(false));
+        for _ in 0..600 {
+            assert!(!g.admit(false), "10 s of 60 fps with the window hidden render nothing");
+        }
+        assert!(g.mark_painted());
+        assert!(!g.mark_painted(), "the redraw request is one-shot");
+    }
+
+    #[test]
+    fn frame_gate_concurrent_paint_never_loses_a_skip() {
+        use std::sync::Arc;
+        for _ in 0..2000 {
+            let g = Arc::new(FrameGate::new());
+            assert!(g.admit(false));
+            let g2 = g.clone();
+            let ui = std::thread::spawn(move || g2.mark_painted());
+            let rendered = g.admit(false);
+            let redraw = ui.join().unwrap();
+            // either the frame rendered, or the paint saw the skip and asked for a redraw
+            assert!(rendered || redraw);
+        }
+    }
+
+    #[test]
+    fn frame_gate_restore_painted_unblocks_after_error() {
+        let g = FrameGate::new();
+        assert!(g.admit(false));
+        assert!(!g.admit(false));
+        g.restore_painted();
+        assert!(g.admit(false), "failed render must not leave the gate permanently closed");
+    }
+
+    #[test]
+    fn libmpv_renders_skips_without_stall_and_recovers_after_pause_resize() {
+        use super::{Mpv, MpvEvent};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        if !super::available() {
+            return;
+        }
+        let log_path = std::env::temp_dir().join(format!("cachytube-mpv-test-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&log_path);
+        let log_str = log_path.to_string_lossy().into_owned();
+
+        let (tx, rx) = mpsc::channel::<MpvEvent>();
+        let opts = [
+            ("vo", "libmpv"),
+            ("ao", "null"),
+            ("keep-open", "yes"),
+            ("idle", "yes"),
+            ("terminal", "no"),
+            ("load-scripts", "no"),
+            ("sws-allow-zimg", "no"),
+            ("sws-fast", "yes"),
+            ("sws-scaler", "fast-bilinear"),
+            ("log-file", log_str.as_str()),
+        ];
+        let mpv = Mpv::new(&opts, move |ev| {
+            let _ = tx.send(ev);
+        })
+        .expect("Mpv::new");
+        mpv.set_render_size(320, 240);
+
+        // Generate a tiny seekable MP4 when ffmpeg is available; otherwise use lavfi testsrc.
+        let clip_path = std::env::temp_dir().join(format!("cachytube-mpv-test-{}.mp4", std::process::id()));
+        let _ = std::fs::remove_file(&clip_path);
+        let seekable = std::process::Command::new("ffmpeg")
+            .args([
+                "-y", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc=duration=4:size=320x240:rate=30",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac",
+            ])
+            .arg(&clip_path)
+            .status()
+            .is_ok_and(|s| s.success());
+        let src = if seekable {
+            clip_path.to_string_lossy().into_owned()
+        } else {
+            "av://lavfi:testsrc=duration=4:size=320x240:rate=30".into()
+        };
+
+        // 1. Load clip with a tricky title starting with '[' and containing ',' and '"'
+        let title = r#"[OFFICIAL], "Test" %100% 🎬"#;
+        let load_opts = format!("pause=no,force-media-title=%{}%{title}", title.len());
+        mpv.command(&["loadfile", &src, "replace", "-1", &load_opts])
+            .expect("queue loadfile");
+
+        let wait_frame = |mpv: &Mpv, want_w: Option<u32>, timeout_ms: u64| {
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+            while Instant::now() < deadline {
+                if let Ok(ev) = rx.recv_timeout(Duration::from_millis(50)) {
+                    if let MpvEvent::CommandFailed { args, error } = &ev {
+                        panic!("unexpected CommandFailed for {args:?}: {error}");
+                    }
+                    if matches!(ev, MpvEvent::Frame) {
+                        if let Some(f) = mpv.take_frame() {
+                            let non_black = f.data.chunks_exact(4).any(|px| px[0] > 16 || px[1] > 16 || px[2] > 16);
+                            let opaque = f.data.chunks_exact(4).all(|px| px[3] == 255);
+                            if non_black && opaque && want_w.is_none_or(|w| f.width == w) {
+                                return Some(f);
+                            }
+                            mpv.frame_painted();
+                        }
+                    }
+                }
+            }
+            None
+        };
+
+        let first = wait_frame(&mpv, Some(320), 4000).expect("first non-black BGRA frame");
+        assert_eq!(first.height, 240);
+
+        // 2. Simulate minimized/hidden window: do NOT call frame_painted() for 900 ms (~27 frames).
+        //    SKIP_RENDERING must consume updates cleanly without vo_libmpv stall warnings.
+        std::thread::sleep(Duration::from_millis(900));
+        while rx.try_recv().is_ok() {}
+
+        // 3. Simulate restoring window: frame_painted() triggers redraw and yields a fresh frame.
+        mpv.frame_painted();
+        let resumed = wait_frame(&mpv, Some(320), 2000).expect("frame after restoring from hidden state");
+        assert!(resumed.serial > first.serial);
+
+        // 4. Pause, seek (when seekable), and resize while paused: set_render_size must produce a 480x360 frame.
+        mpv.set_flag("pause", true);
+        std::thread::sleep(Duration::from_millis(100));
+        mpv.frame_painted();
+        if seekable {
+            mpv.command(&["seek", "1.5", "absolute+exact"]).unwrap();
+            let _ = wait_frame(&mpv, Some(320), 2000).expect("seeked frame while paused");
+            mpv.frame_painted();
+        }
+        mpv.set_render_size(480, 360);
+        let resized = wait_frame(&mpv, Some(480), 2000).expect("resized frame while paused");
+        assert_eq!(resized.height, 360);
+
+        // 5. Park buffer release + unpause recovery.
+        mpv.release_render_buffer();
+        mpv.set_flag("pause", false);
+        mpv.frame_painted();
+        assert!(wait_frame(&mpv, Some(480), 2000).is_some(), "frames must resume after release_render_buffer");
+
+        // 6. Unquoted '[' in loadfile options is rejected (unlike step 1 with mpv_verbatim),
+        //    and async command failures surface as MpvEvent::CommandFailed.
+        assert!(
+            mpv.command(&["loadfile", &src, "replace", "-1", "force-media-title=[unquoted"]).is_err(),
+            "unquoted '[' in loadfile options must fail parsing"
+        );
+        mpv.command(&["sub-remove"]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_failed = false;
+        while Instant::now() < deadline {
+            if let Ok(MpvEvent::CommandFailed { args, .. }) = rx.recv_timeout(Duration::from_millis(50)) {
+                if args.first().map(String::as_str) == Some("sub-remove") {
+                    saw_failed = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_failed, "expected MpvEvent::CommandFailed for failing async command");
+
+        drop(mpv);
+        let _ = std::fs::remove_file(&clip_path);
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        let _ = std::fs::remove_file(&log_path);
+        assert!(!log.contains("not being called or stuck"), "vo/libmpv stalled while hidden:\n{log}");
+        assert!(!log.contains("Audio/Video desynchronisation"), "A/V desync while hidden:\n{log}");
+    }
 }

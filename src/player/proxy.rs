@@ -588,7 +588,8 @@ fn serve_pass(conn: &mut TcpStream, url: &str, range: Option<(u64, Option<u64>)>
     // where a resumed request has to end: YouTube refuses open-ended ranges
     let (start, end) = range.unwrap_or((0, None));
     let end = end.or_else(|| content_len.as_deref()?.parse::<u64>().ok().filter(|l| *l > 0).map(|l| start + l - 1));
-    let can_keep = keep_alive && content_len.is_some();
+    let expected_len = content_len.as_deref().and_then(|v| v.trim().parse::<u64>().ok());
+    let can_keep = keep_alive && expected_len.is_some();
     let conn_hdr = if can_keep { "keep-alive" } else { "close" };
     let mut head = format!(
         "HTTP/1.1 {status} {}\r\nContent-Type: {}\r\nConnection: {conn_hdr}\r\n",
@@ -643,7 +644,8 @@ fn serve_pass(conn: &mut TcpStream, url: &str, range: Option<(u64, Option<u64>)>
         sent += n as u64;
     }
     conn.flush()?;
-    Ok(can_keep)
+    // a body shorter than announced would desync the next response on this connection
+    Ok(can_keep && expected_len == Some(sent))
 }
 
 /// Requests `url` (optionally a byte range), retrying a few times on errors.
@@ -668,19 +670,51 @@ fn open_pass(url: &str, range: Option<(u64, Option<u64>)>) -> Option<ureq::http:
     None
 }
 
+/// A local upstream (the tests' fake servers): range retries need no real backoff.
+fn is_loopback(url: &str) -> bool {
+    url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:") || url.starts_with("http://[::1]:")
+}
+
 fn agent() -> &'static ureq::Agent {
     crate::api::http::shared_agent()
 }
 
 /// Learns the total size with a 1-byte request when the API didn't provide it.
 fn probe_len(url: &str) -> Option<u64> {
-    let r = agent().get(url).header("User-Agent", crate::api::http::BROWSER_UA).header("Range", "bytes=0-0").call().ok()?;
+    let r = fetch_range_retrying(url, 0, 0)?;
     let cr = r.headers().get("content-range")?.to_str().ok()?.to_string();
     cr.rsplit('/').next()?.trim().parse().ok()
 }
 
-fn fetch_range(url: &str, start: u64, end: u64) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+type RangeResponse = Result<ureq::http::Response<ureq::Body>, ureq::Error>;
+
+fn fetch_range(url: &str, start: u64, end: u64) -> RangeResponse {
     agent().get(url).header("User-Agent", crate::api::http::BROWSER_UA).header("Range", &format!("bytes={start}-{end}")).call()
+}
+
+/// The response when it carries the range's bytes (206, or 200 for a whole small file).
+fn range_ok(res: RangeResponse, start: u64, end: u64) -> Option<ureq::http::Response<ureq::Body>> {
+    if crate::perf::on() {
+        match &res {
+            Ok(r) => eprintln!("[proxy] {start}-{end} -> {}", r.status()),
+            Err(e) => eprintln!("[proxy] {start}-{end} -> error {e}"),
+        }
+    }
+    res.ok().filter(|r| matches!(r.status().as_u16(), 200 | 206))
+}
+
+/// Waits before each new attempt at a range YouTube refuses. Stream URLs fresh from yt-dlp
+/// (its TV client, which plays videos made for kids) answer 403 for their first ~2.5 s.
+const RANGE_RETRY_MS: [u64; 6] = [300, 600, 900, 1200, 1500, 1500];
+const LOOPBACK_RETRY_MS: [u64; 6] = [10, 10, 10, 10, 10, 10];
+
+/// One range, asked for again while it is refused; None once ~6 s of attempts failed.
+fn fetch_range_retrying(url: &str, start: u64, end: u64) -> Option<ureq::http::Response<ureq::Body>> {
+    let delays = if is_loopback(url) { &LOOPBACK_RETRY_MS } else { &RANGE_RETRY_MS };
+    std::iter::once(0).chain(delays.iter().copied()).find_map(|wait| {
+        std::thread::sleep(Duration::from_millis(wait));
+        range_ok(fetch_range(url, start, end), start, end)
+    })
 }
 
 fn serve(mut conn: TcpStream) -> std::io::Result<()> {
@@ -788,6 +822,19 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
             return Ok(());
         }
         let body_len = end - start + 1;
+        // the first chunk is asked for before answering: a range YouTube keeps refusing reaches
+        // mpv as an HTTP error (so the player falls back), not as a 206 cut off before its body
+        let mut next = None;
+        if method != "HEAD" {
+            let first_end = start.saturating_add(FIRST_CHUNK - 1).min(end);
+            match fetch_range_retrying(&url, start, first_end) {
+                Some(r) => next = Some((start, r)),
+                None => {
+                    conn.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+                    return Ok(());
+                }
+            }
+        }
         let head = if range.is_some() {
             format!(
                 "HTTP/1.1 206 Partial Content\r\nContent-Type: {mime}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n"
@@ -806,66 +853,53 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
         // the next chunk's request, started while this one is forwarded: each chunk is a new
         // request to YouTube, and waiting for its first byte only after the previous body
         // left a gap that a 2x 1080p60 stream could not afford
-        let mut upcoming: Option<(u64, std::thread::JoinHandle<Result<ureq::http::Response<ureq::Body>, ureq::Error>>)> = None;
+        let mut upcoming: Option<(u64, std::thread::JoinHandle<RangeResponse>)> = None;
         while pos <= end {
             let size = if first { FIRST_CHUNK } else { CHUNK };
             first = false;
             let chunk_end = pos.saturating_add(size - 1).min(end);
-            let mut attempt = 0;
+            // fetched before the head, prefetched while the previous chunk was forwarded, or now
+            let resp = next
+                .take()
+                .filter(|(at, _)| *at == pos)
+                .map(|(_, r)| r)
+                .or_else(|| {
+                    let (at, task) = upcoming.take().filter(|(at, _)| *at == pos)?;
+                    range_ok(task.join().ok()?, at, chunk_end)
+                })
+                .or_else(|| fetch_range_retrying(&url, pos, chunk_end));
+            let Some(r) = resp else { return Ok(()) };
+            if r.status().as_u16() == 206 && chunk_end < end {
+                let (next, stop) = (chunk_end + 1, chunk_end.saturating_add(CHUNK).min(end));
+                let url = url.clone();
+                upcoming = std::thread::Builder::new()
+                    .name("proxy-prefetch".into())
+                    .spawn(move || fetch_range(&url, next, stop))
+                    .ok()
+                    .map(|task| (next, task));
+            }
+            let mut body = r.into_body().into_reader();
             loop {
-                let resp = upcoming
-                    .take()
-                    .filter(|(at, _)| *at == pos)
-                    .and_then(|(_, task)| task.join().ok())
-                    .unwrap_or_else(|| fetch_range(&url, pos, chunk_end));
-                if crate::perf::on() {
-                    match &resp {
-                        Ok(r) => eprintln!("[proxy] {pos}-{chunk_end} -> {}", r.status()),
-                        Err(e) => eprintln!("[proxy] {pos}-{chunk_end} -> error {e}"),
-                    }
-                }
-                match resp {
-                    Ok(r) if r.status().as_u16() == 206 || r.status().as_u16() == 200 => {
-                        if r.status().as_u16() == 206 && chunk_end < end {
-                            let (next, stop) = (chunk_end + 1, chunk_end.saturating_add(CHUNK).min(end));
-                            let url = url.clone();
-                            upcoming = std::thread::Builder::new()
-                                .name("proxy-prefetch".into())
-                                .spawn(move || fetch_range(&url, next, stop))
-                                .ok()
-                                .map(|task| (next, task));
-                        }
-                        let mut body = r.into_body().into_reader();
-                        loop {
-                            let n = match body.read(&mut buf) {
-                                Ok(n) => n,
-                                Err(e) => {
-                                    if crate::perf::on() {
-                                        eprintln!("[proxy] upstream read error at {pos}: {e}");
-                                    }
-                                    break;
-                                }
-                            };
-                            if n == 0 {
-                                break;
-                            }
-                            // a write error means mpv closed the connection (e.g. it seeked)
-                            if let Err(e) = conn.write_all(&buf[..n]) {
-                                if crate::perf::on() {
-                                    eprintln!("[proxy] client closed at {pos}: {e}");
-                                }
-                                return Err(e);
-                            }
-                            pos += n as u64;
+                let n = match body.read(&mut buf) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        if crate::perf::on() {
+                            eprintln!("[proxy] upstream read error at {pos}: {e}");
                         }
                         break;
                     }
-                    _ if attempt < 3 => {
-                        attempt += 1;
-                        std::thread::sleep(std::time::Duration::from_millis(300 * attempt));
-                    }
-                    _ => return Ok(()),
+                };
+                if n == 0 {
+                    break;
                 }
+                // a write error means mpv closed the connection (e.g. it seeked)
+                if let Err(e) = conn.write_all(&buf[..n]) {
+                    if crate::perf::on() {
+                        eprintln!("[proxy] client closed at {pos}: {e}");
+                    }
+                    return Err(e);
+                }
+                pos += n as u64;
             }
             if pos <= chunk_end {
                 // upstream ended early; retry from where we are (but don't spin forever)
@@ -1068,6 +1102,23 @@ mod range_prefetch_tests {
         request.to_ascii_lowercase()
     }
 
+    fn accept_within(listener: &TcpListener, secs: u64) -> Option<TcpStream> {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        loop {
+            match listener.accept() {
+                Ok((socket, _)) => {
+                    socket.set_nonblocking(false).unwrap();
+                    return Some(socket);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
     #[test]
     fn requests_the_next_range_before_the_first_body_finishes() {
         let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1076,23 +1127,11 @@ mod range_prefetch_tests {
         let url = format!("http://{}/data", upstream.local_addr().unwrap());
         let id = register(p, &url, Some(total), "application/octet-stream");
         let server = std::thread::spawn(move || {
-            let (mut first, _) = upstream.accept().unwrap();
+            let mut first = accept_within(&upstream, 5).expect("the proxy never asked upstream for the first range");
             assert!(request(&first).contains(&format!("range: bytes=0-{}", FIRST_CHUNK - 1)));
             write!(first, "HTTP/1.1 206 Partial Content\r\nContent-Length: {FIRST_CHUNK}\r\nConnection: close\r\n\r\n").unwrap();
             // the second request must arrive while the first body is still unsent
-            upstream.set_nonblocking(true).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(3);
-            let second = loop {
-                match upstream.accept() {
-                    Ok((socket, _)) => break Some(socket),
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(_) => break None,
-                }
-            };
-            let Some(mut second) = second else { return false };
-            second.set_nonblocking(false).unwrap();
+            let Some(mut second) = accept_within(&upstream, 3) else { return false };
             assert!(request(&second).contains(&format!("range: bytes={FIRST_CHUNK}-{}", total - 1)));
             second.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nConnection: close\r\n\r\nend").unwrap();
             first.write_all(&vec![b'a'; FIRST_CHUNK as usize]).unwrap();
@@ -1137,5 +1176,54 @@ mod range_prefetch_tests {
         assert!(server.join().unwrap().contains("range: bytes=5-9"), "a bounded range from the byte reached");
         assert!(result.starts_with(b"HTTP/1.1 200 OK"), "{}", String::from_utf8_lossy(&result));
         assert!(result.ends_with(b"\r\n\r\nhelloworld"), "{}", String::from_utf8_lossy(&result));
+    }
+
+    #[test]
+    fn retries_transient_403_and_returns_502_when_upstream_keeps_refusing() {
+        // Case 1: two 403 replies followed by 206 must deliver the 206 body cleanly.
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let p = proxy().unwrap();
+        let url = format!("http://{}/retry", upstream.local_addr().unwrap());
+        let id = register(p, &url, Some(5), "video/mp4");
+        let srv = std::thread::spawn(move || {
+            for attempt in 0..3 {
+                let mut sock = accept_within(&upstream, 3).expect("upstream connection");
+                let _ = request(&sock);
+                if attempt < 2 {
+                    sock.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                } else {
+                    sock.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello").unwrap();
+                }
+            }
+        });
+        let mut client = TcpStream::connect(("127.0.0.1", p.port)).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(client, "GET /s/{id} HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-4\r\nConnection: close\r\n\r\n").unwrap();
+        let mut out = Vec::new();
+        client.read_to_end(&mut out).unwrap();
+        srv.join().unwrap();
+        let out_s = String::from_utf8(out).unwrap();
+        assert!(out_s.starts_with("HTTP/1.1 206 Partial Content"), "{out_s}");
+        assert!(out_s.ends_with("\r\n\r\nhello"), "{out_s}");
+
+        // Case 2: persistent 403 must reach mpv as 502 (never a truncated 206).
+        let upstream2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url2 = format!("http://{}/deny", upstream2.local_addr().unwrap());
+        let id2 = register(p, &url2, Some(5), "video/mp4");
+        let srv2 = std::thread::spawn(move || {
+            for _ in 0..=RANGE_RETRY_MS.len() {
+                let Some(mut sock) = accept_within(&upstream2, 3) else { break };
+                let _ = request(&sock);
+                sock.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            }
+        });
+        let mut client2 = TcpStream::connect(("127.0.0.1", p.port)).unwrap();
+        client2.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(client2, "GET /s/{id2} HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-4\r\nConnection: close\r\n\r\n").unwrap();
+        let mut out2 = Vec::new();
+        client2.read_to_end(&mut out2).unwrap();
+        srv2.join().unwrap();
+        let out2_s = String::from_utf8(out2).unwrap();
+        assert!(out2_s.starts_with("HTTP/1.1 502 Bad Gateway"), "{out2_s}");
     }
 }

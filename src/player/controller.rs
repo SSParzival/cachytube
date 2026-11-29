@@ -50,6 +50,8 @@ pub struct Player {
     pub sb_prompt: Option<Segment>,
     muted_by_sb: bool,
     pub caption: Option<usize>,
+    /// True once `sub-add` added an external track to the current file (avoids spurious `sub-remove` errors)
+    sub_loaded: bool,
     pub queue: Vec<VideoItem>,
     pub queue_pos: Option<usize>,
     pub chapters: Vec<Chapter>,
@@ -61,6 +63,8 @@ pub struct Player {
     ambient_tick: u32,
     pub loop_video: bool,
     load_serial: u64,
+    /// the source last handed to `loadfile`: a refusal for an older one is stale
+    loaded_src: String,
     last_progress_save: f64,
     pub storyboard: Option<Storyboard>,
     last_prop_notify: std::time::Instant,
@@ -220,7 +224,7 @@ pub fn prewarm(cx: &mut App) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static STARTED: AtomicBool = AtomicBool::new(false);
     let pl = player(cx);
-    if pl.read(cx).mpv.is_some() || STARTED.swap(true, Ordering::SeqCst) {
+    if pl.read(cx).is_live_or_loading() || STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
     let s = store::settings_snapshot();
@@ -307,6 +311,7 @@ fn mpv_options_for(s: &store::Settings, background: bool) -> Vec<(String, String
         ("hr-seek", "yes"),
         ("force-seekable", "yes"),
         ("audio-client-name", "Cachytube"),
+        ("audio-fallback-to-null", "yes"),
         ("sub-font-size", "42"),
         ("sub-border-size", "2.5"),
         ("sub-auto", "no"),
@@ -386,6 +391,7 @@ impl Player {
             sb_prompt: None,
             muted_by_sb: false,
             caption: None,
+            sub_loaded: false,
             queue: Vec::new(),
             queue_pos: None,
             chapters: Vec::new(),
@@ -395,6 +401,7 @@ impl Player {
             ambient_tick: 0,
             loop_video: s.loop_video,
             load_serial: 0,
+            loaded_src: String::new(),
             last_progress_save: 0.0,
             storyboard: None,
             last_prop_notify: std::time::Instant::now(),
@@ -607,7 +614,7 @@ impl Player {
             MpvEvent::EndFile { eof, error } => {
                 if let Some(e) = error {
                     if self.video.is_some() {
-                        if self.loading && !self.fallback_tried {
+                        if (self.loading || self.time < 5.0) && !self.fallback_tried {
                             self.fallback_to_ytdlp(cx);
                         } else {
                             self.loading = false;
@@ -661,8 +668,34 @@ impl Player {
                     cx.notify();
                 }
             }
+            MpvEvent::CommandFailed { args, error } => self.on_command_failed(args, error, cx),
             MpvEvent::Shutdown => {}
         }
+    }
+
+    /// mpv refused a command. A refused `loadfile` would otherwise leave the player loading
+    /// forever with no picture or sound.
+    fn on_command_failed(&mut self, args: Vec<String>, error: String, cx: &mut Context<Self>) {
+        let current_load = args.first().is_some_and(|c| c == "loadfile") && args.get(1) == Some(&self.loaded_src);
+        if !current_load {
+            eprintln!("[mpv] {} failed: {error}", args.first().map(String::as_str).unwrap_or("command"));
+            return;
+        }
+        match (&self.mpv, args.as_slice()) {
+            // mpv before 0.38 has no index argument and takes the options third
+            (Some(m), [_, src, flags, _, opts]) => {
+                if let Err(e) = m.command(&["loadfile", src, flags, opts]) {
+                    self.fail_load(e.to_string(), cx);
+                }
+            }
+            _ => self.fail_load(format!("Could not open the video: {error}"), cx),
+        }
+    }
+
+    fn fail_load(&mut self, error: String, cx: &mut Context<Self>) {
+        self.loading = false;
+        self.error = Some(error);
+        cx.notify();
     }
 
     fn on_ended(&mut self, cx: &mut Context<Self>) {
@@ -1050,7 +1083,7 @@ impl Player {
                         // music always starts at 1x; otherwise the channel's or the default speed
                         // (a restored tab keeps the speed it had)
                         let speed = explicit_speed.unwrap_or_else(|| {
-                            if music {
+                            if music || p.streams.as_ref().is_some_and(|i| i.is_live) {
                                 return 1.0;
                             }
                             p.channel_id
@@ -1132,7 +1165,7 @@ impl Player {
     fn load_current(&mut self, start: Option<f64>, keep_pause: bool, cx: &mut Context<Self>) {
         let (Some(mpv), Some(info)) = (self.mpv.clone(), self.streams.clone()) else { return };
         let s = store::settings_snapshot();
-        let src = if info.hls_only {
+        let src = if info.hls_only || info.is_live || (info.video.is_empty() && info.muxed.is_empty()) {
             let audio = streams::hls_audio_choice(&info, self.audio_track.as_deref());
             info.hls_url.as_deref().map(|u| {
                 // audio only: mpv reads no video segments
@@ -1141,13 +1174,11 @@ impl Player {
                 }
                 crate::player::proxy::local_hls(u, self.quality, audio.as_deref())
             })
-        } else if info.is_live || (info.video.is_empty() && info.muxed.is_empty()) {
-            info.hls_url.clone()
         } else {
             let (v, a) = streams::pick_formats(&info, self.quality, &s.codec_pref, self.audio_track.as_deref());
             let v = if self.audio_only { None } else { v };
             if v.is_none() && a.is_none() {
-                info.muxed.last().map(|m| m.url.clone())
+                info.muxed.last().map(|m| crate::player::proxy::local_url(&m.url, m.content_length, &m.mime))
             } else {
                 streams::mpv_source(v, a, info.length_secs)
             }
@@ -1164,8 +1195,10 @@ impl Player {
             // segments libavformat reads before playback can start or resume
             opts.push("demuxer-lavf-analyzeduration=0.8".into());
         }
-        if let Some(t) = start.filter(|t| *t > 0.0) {
-            opts.push(format!("start={t}"));
+        if !info.is_live {
+            if let Some(t) = start.filter(|t| *t > 0.0) {
+                opts.push(format!("start={t}"));
+            }
         }
         if keep_pause && was_paused {
             opts.push("pause=yes".into());
@@ -1173,15 +1206,15 @@ impl Player {
             opts.push("pause=no".into());
         }
         if let Some(v) = &self.video {
-            opts.push(format!("force-media-title={}", v.title.replace(',', " ")));
+            opts.push(format!("force-media-title={}", mpv_verbatim(&v.title)));
         }
         mpv.set("vid", if self.audio_only { "no" } else { "auto" });
         self.loading = true;
-        // mpv 0.38 added an index argument; older libmpv (Ubuntu 22.04's 0.34) takes options third
-        let joined = opts.join(",");
-        let res = mpv.command(&["loadfile", &src, "replace", "-1", &joined]).or_else(|_| mpv.command(&["loadfile", &src, "replace", &joined]));
-        if let Err(e) = res {
-            self.error = Some(e.to_string());
+        self.sub_loaded = false;
+        // mpv 0.38 added the index argument; an older libmpv refuses it (see `on_command_failed`)
+        self.loaded_src = src.clone();
+        if let Err(e) = mpv.command(&["loadfile", &src, "replace", "-1", &opts.join(",")]) {
+            self.fail_load(e.to_string(), cx);
         }
         // Pre-warm the next video in the active playlist/queue so advancing is instant.
         if let Some(next) = self.queue_pos.and_then(|i| self.queue.get(i + 1)) {
@@ -1252,9 +1285,13 @@ impl Player {
     fn apply_caption(&mut self) {
         self.apply_caption_style();
         let (Some(mpv), Some(info)) = (&self.mpv, &self.streams) else { return };
-        let _ = mpv.command(&["sub-remove"]);
+        if std::mem::take(&mut self.sub_loaded) {
+            let _ = mpv.command(&["sub-remove"]);
+        }
         if let Some(c) = self.caption.and_then(|i| info.captions.get(i)) {
-            let _ = mpv.command(&["sub-add", &c.url, "select", &c.name, &c.lang]);
+            if mpv.command(&["sub-add", &c.url, "select", &c.name, &c.lang]).is_ok() {
+                self.sub_loaded = true;
+            }
         } else {
             mpv.set("sid", "no");
         }
@@ -1539,6 +1576,7 @@ impl Player {
         self.video = None;
         self.streams = None;
         self.loading = false;
+        self.sub_loaded = false;
         self.paused = true;
         self.queue.clear();
         self.queue_pos = None;
@@ -1602,6 +1640,12 @@ impl<F: FnMut()> Drop for Guard<F> {
 }
 fn scopeguard<F: FnMut()>(f: F) -> Guard<F> {
     Guard(f)
+}
+
+/// A `loadfile` option value that mpv takes verbatim (`%bytes%text`). Unquoted, a title
+/// starting with `[`, `"` or `%` reads as quoting and mpv refuses the whole command.
+fn mpv_verbatim(v: &str) -> String {
+    format!("%{}%{v}", v.len())
 }
 
 /// Average colour of a BGRA frame from a sparse sample grid, slightly brightened
@@ -1760,6 +1804,7 @@ mod seek_tests {
         assert_eq!(get(&opts, "hwdec"), Some(super::HWDEC), "Vulkan video first, then VA-API");
         assert!(super::HWDEC.starts_with("vulkan-copy,vaapi-copy"));
         assert_eq!(get(&opts, "sws-allow-zimg"), Some("no"));
+        assert_eq!(get(&opts, "audio-fallback-to-null"), Some("yes"));
         let off = super::mpv_options(&crate::store::Settings { hwdec: false, ..Default::default() });
         assert_eq!(get(&off, "hwdec"), Some("no"));
         assert!(get(&opts, "demuxer-lavf-o").unwrap_or("").contains("reconnect=1"));
@@ -1771,6 +1816,14 @@ mod seek_tests {
         assert_eq!(get(&bg, "pause"), Some("yes"));
         for script in ["load-scripts", "load-stats-overlay", "load-console", "load-select", "load-auto-profiles"] {
             assert_eq!(get(&opts, script), Some("no"), "{script}: no Lua scripts per player");
+        }
+    }
+
+    #[test]
+    fn mpv_verbatim_prefixes_exact_utf8_byte_length() {
+        for title in ["[OFFICIAL] Video, Part 1", "\"Quoted\"", "%10% test", "los JUEGOS son RAROS 🤨"] {
+            let encoded = super::mpv_verbatim(title);
+            assert_eq!(encoded, format!("%{}%{title}", title.len()));
         }
     }
 }

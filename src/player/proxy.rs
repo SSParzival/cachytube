@@ -50,8 +50,7 @@ fn playlist_cache_get(url: &str) -> Option<String> {
     hit
 }
 
-fn pick_master_urls(text: &str, max_height: u32, audio_name: Option<&str>) -> (Option<String>, Option<String>) {
-    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+fn select_master_variant<'a>(lines: &[&'a str], max_height: u32, audio_name: Option<&str>) -> Option<(&'a str, &'a str, Option<(&'a str, String)>)> {
     let mut medias = Vec::new();
     let mut variants: Vec<(&str, &str)> = Vec::new();
     let mut i = 0;
@@ -73,35 +72,54 @@ fn pick_master_urls(text: &str, max_height: u32, audio_name: Option<&str>) -> (O
             .and_then(|r| r.split_once('x').and_then(|(w, h)| Some(crate::api::streams::quality_class(w.parse().ok()?, h.parse().ok()?))))
             .unwrap_or(0)
     };
-    let pref = crate::store::settings_snapshot().codec_pref.clone();
+    let st = crate::store::settings_snapshot();
+    let pref = st.codec_pref.clone();
+    let enhanced = st.enhanced_bitrate;
     let codec_rank = |l: &str| -> u32 {
         let c = hls_attr(l, "CODECS").unwrap_or_default().to_lowercase();
         let kind = if c.contains("av01") { "av1" } else if c.contains("vp09") || c.contains("vp9") { "vp9" } else { "h264" };
         if kind == pref { 3 } else if kind == "h264" { 2 } else { 1 }
     };
+    let fps = |l: &str| hls_attr(l, "FRAME-RATE").and_then(|f| f.parse::<f64>().ok()).unwrap_or(0.0) as u32;
     let bw = |l: &str| hls_attr(l, "BANDWIDTH").and_then(|b| b.parse::<u64>().ok()).unwrap_or(0);
     let fits: Vec<&(&str, &str)> = variants.iter().filter(|(l, _)| max_height == 0 || class(l) <= max_height).collect();
     let chosen = if fits.is_empty() {
         variants.iter().min_by_key(|(l, _)| (class(l), bw(l)))
     } else {
-        fits.into_iter().max_by_key(|(l, _)| (class(l), !crate::api::streams::is_hdr_codecs(&hls_attr(l, "CODECS").unwrap_or_default()), codec_rank(l), bw(l)))
+        fits.into_iter().max_by_key(|(l, _)| {
+            let sdr = !crate::api::streams::is_hdr_codecs(&hls_attr(l, "CODECS").unwrap_or_default());
+            if enhanced {
+                (class(l), sdr, fps(l), bw(l), codec_rank(l) as u64)
+            } else {
+                (class(l), sdr, fps(l), codec_rank(l) as u64, bw(l))
+            }
+        })
     };
-    let Some((inf, uri)) = chosen else { return (None, None) };
-    let audio_uri = hls_attr(inf, "AUDIO").and_then(|group| {
+    let (inf, uri) = chosen?;
+    let audio = hls_attr(inf, "AUDIO").and_then(|group| {
         let in_group: Vec<&&str> = medias
             .iter()
             .filter(|m| hls_attr(m, "TYPE").as_deref() == Some("AUDIO") && hls_attr(m, "GROUP-ID").as_deref() == Some(group.as_str()))
             .collect();
         let name_of = |m: &str| crate::api::streams::hls_media_name(m).unwrap_or_default();
-        let audio = audio_name
+        let m = audio_name
             .and_then(|want| in_group.iter().find(|m| name_of(m) == want))
             .or_else(|| in_group.iter().find(|m| name_of(m).to_lowercase().contains("original")))
             .or_else(|| in_group.iter().find(|m| hls_attr(m, "DEFAULT").as_deref() == Some("YES")))
             .or_else(|| in_group.first())
             .copied()?;
-        hls_attr(audio, "URI")
+        let u = hls_attr(m, "URI")?;
+        Some((*m, u))
     });
-    (Some((*uri).to_string()), audio_uri)
+    Some((inf, uri, audio))
+}
+
+fn pick_master_urls(text: &str, max_height: u32, audio_name: Option<&str>) -> (Option<String>, Option<String>) {
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    match select_master_variant(&lines, max_height, audio_name) {
+        Some((_, uri, audio)) => (Some(uri.to_string()), audio.map(|(_, u)| u)),
+        None => (None, None),
+    }
 }
 
 // ---- opening prefetch ----------------------------------------------------
@@ -140,14 +158,17 @@ const OPENING_WAIT: Duration = Duration::from_secs(12);
 
 /// Starts fetching what mpv asks for first when it opens `master_url` at `start` seconds.
 pub fn prefetch_opening(master_url: &str, max_height: u32, audio: Option<&str>, start: f64) {
-    let generation = {
+    let (generation, dropped_bytes) = {
         let mut o = OPENING.lock();
         let o = o.get_or_insert_with(Opening::default);
         o.generation += 1;
         o.slots.clear();
-        o.bytes = 0;
-        o.generation
+        let prev = std::mem::replace(&mut o.bytes, 0);
+        (o.generation, prev)
     };
+    if dropped_bytes > 0 {
+        crate::mem::trim_soon();
+    }
     OPENING_READY.notify_all();
     let (master_url, audio) = (master_url.to_owned(), audio.map(str::to_owned));
     let _ = std::thread::Builder::new().name("hls-opening".into()).spawn(move || {
@@ -163,21 +184,30 @@ pub fn prefetch_opening(master_url: &str, max_height: u32, audio: Option<&str>, 
             }
         }
         std::thread::sleep(OPENING_KEEP);
-        let mut o = OPENING.lock();
-        if let Some(o) = o.as_mut().filter(|o| o.generation == generation) {
-            o.slots.retain(|_, slot| matches!(slot, Slot::Pending));
-            o.bytes = 0;
+        let mut dropped = 0usize;
+        {
+            let mut o = OPENING.lock();
+            if let Some(o) = o.as_mut().filter(|o| o.generation == generation) {
+                o.slots.retain(|_, slot| matches!(slot, Slot::Pending));
+                dropped = std::mem::replace(&mut o.bytes, 0);
+            }
+        }
+        if dropped > 0 {
+            crate::mem::trim_soon();
         }
     });
 }
 
 /// One rendition's playlist, then its init section and opening segments.
 fn prefetch_rendition(generation: u64, url: &str, start: f64) {
-    let body = fetch_bytes(url);
+    // Re-use a playlist already validated and cached by streams.rs (0 RTT)
+    let cached = playlist_cache_get(url);
+    let body = if cached.is_some() { None } else { fetch_bytes(url) };
+    let text_ref = cached
+        .as_deref()
+        .or_else(|| body.as_ref().and_then(|(b, _)| std::str::from_utf8(b).ok()));
     // byte-range playlists share one file and live ones change: leave those to mpv
-    let media = body
-        .as_ref()
-        .and_then(|(b, _)| std::str::from_utf8(b).ok())
+    let media = text_ref
         .filter(|t| t.contains("#EXT-X-ENDLIST") && !t.contains("#EXT-X-BYTERANGE"))
         .map(|t| opening_media(t, start))
         .unwrap_or_default();
@@ -273,9 +303,9 @@ fn take_opening(url: &str) -> Option<Body> {
 fn fetch_bytes(url: &str) -> Option<Body> {
     for attempt in 0..3u64 {
         if attempt > 0 {
-            std::thread::sleep(Duration::from_millis(300 * attempt));
+            std::thread::sleep(Duration::from_millis(200));
         }
-        let Ok(mut r) = agent().get(url).header("User-Agent", crate::api::http::BROWSER_UA).call() else { continue };
+        let Ok(mut r) = agent(url).get(url).header("User-Agent", crate::api::http::BROWSER_UA).call() else { continue };
         if r.status().as_u16() >= 400 {
             continue;
         }
@@ -287,16 +317,127 @@ fn fetch_bytes(url: &str) -> Option<Body> {
     None
 }
 
+const MAX_ENTRIES: usize = 60_000;
+// Every segment of the video and audio playlists of the playing video must fit:
+// 2 x 20,000 segments of 5.33 s is about 29 h. Fewer evicted a 14 h video's first
+// playlist while its second was being rewritten, so mpv skipped those segments.
+const KEEP_MEDIA_ENTRIES: usize = 40_000;
+const MAX_HLS_ENTRIES: usize = 1_024;
+
 struct Entry {
     url: String,
     len: Option<u64>,
     mime: String,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct StreamTable {
+    streams: HashMap<u64, Entry>,
+    /// Deduplication index: mime -> (url -> id), kept in sync with `streams`.
+    by_key: HashMap<String, HashMap<String, u64>>,
+    next: u64,
+    use_seq: u64,
+}
+
+impl StreamTable {
+    fn touch(&mut self) -> u64 {
+        self.use_seq = self.use_seq.wrapping_add(1);
+        self.use_seq
+    }
+
+    fn register(&mut self, url: &str, len: Option<u64>, mime: &str) -> u64 {
+        let used = self.touch();
+        if let Some(id) = self.by_key.get(mime).and_then(|urls| urls.get(url).copied()) {
+            if let Some(entry) = self.streams.get_mut(&id) {
+                entry.last_used = used;
+                if entry.len.is_none() {
+                    entry.len = len;
+                }
+                return id;
+            }
+        }
+        self.next += 1;
+        let id = self.next;
+        if self.streams.len() >= MAX_ENTRIES {
+            self.evict();
+        }
+        self.streams.insert(
+            id,
+            Entry { url: url.to_string(), len, mime: mime.to_string(), last_used: used },
+        );
+        self.by_key.entry(mime.to_string()).or_default().insert(url.to_string(), id);
+        id
+    }
+
+    fn get_url(&mut self, id: u64) -> Option<String> {
+        let used = self.touch();
+        let entry = self.streams.get_mut(&id)?;
+        entry.last_used = used;
+        Some(entry.url.clone())
+    }
+
+    fn get_stream(&mut self, id: u64) -> Option<(String, Option<u64>, String)> {
+        let used = self.touch();
+        let entry = self.streams.get_mut(&id)?;
+        entry.last_used = used;
+        Some((entry.url.clone(), entry.len, entry.mime.clone()))
+    }
+
+    fn set_len(&mut self, id: u64, len: u64) {
+        if let Some(entry) = self.streams.get_mut(&id) {
+            entry.len = Some(len);
+        }
+    }
+
+    fn evict(&mut self) {
+        // Evict least-recently-used non-HLS entries first so active/recent HLS
+        // playlists are never displaced by live segment churn.
+        let mut media: Vec<(u64, u64)> = self
+            .streams
+            .iter()
+            .filter(|(_, e)| e.mime != HLS)
+            .map(|(&id, e)| (e.last_used, id))
+            .collect();
+        if media.len() > KEEP_MEDIA_ENTRIES {
+            let remove_count = media.len() - KEEP_MEDIA_ENTRIES;
+            media.select_nth_unstable_by_key(remove_count, |&(used, _)| used);
+            for &(_, id) in &media[..remove_count] {
+                self.remove(id);
+            }
+        }
+        let mut hls: Vec<(u64, u64)> = self
+            .streams
+            .iter()
+            .filter(|(_, e)| e.mime == HLS)
+            .map(|(&id, e)| (e.last_used, id))
+            .collect();
+        if hls.len() > MAX_HLS_ENTRIES {
+            let remove_count = hls.len() - MAX_HLS_ENTRIES;
+            hls.select_nth_unstable_by_key(remove_count, |&(used, _)| used);
+            for &(_, id) in &hls[..remove_count] {
+                self.remove(id);
+            }
+        }
+    }
+
+    fn remove(&mut self, id: u64) {
+        if let Some(entry) = self.streams.remove(&id) {
+            if let Some(urls) = self.by_key.get_mut(&entry.mime) {
+                if urls.get(&entry.url).copied() == Some(id) {
+                    urls.remove(&entry.url);
+                }
+                if urls.is_empty() {
+                    self.by_key.remove(&entry.mime);
+                }
+            }
+        }
+    }
 }
 
 struct Proxy {
     port: u16,
-    streams: Mutex<HashMap<u64, Entry>>,
-    next: Mutex<u64>,
+    table: Mutex<StreamTable>,
 }
 
 fn proxy() -> Option<&'static Proxy> {
@@ -314,7 +455,7 @@ fn proxy() -> Option<&'static Proxy> {
                 }
             })
             .ok()?;
-        Some(Proxy { port, streams: Mutex::new(HashMap::new()), next: Mutex::new(0) })
+        Some(Proxy { port, table: Mutex::new(StreamTable::default()) })
     })
     .as_ref()
 }
@@ -324,20 +465,7 @@ const HLS: &str = "#hls";
 const PASS: &str = "#pass";
 
 fn register(p: &Proxy, url: &str, len: Option<u64>, mime: &str) -> u64 {
-    let id = {
-        let mut n = p.next.lock();
-        *n += 1;
-        *n
-    };
-    let mut s = p.streams.lock();
-    // keep the table bounded: old entries belong to videos no longer playing.
-    // HLS registers one entry per segment, so the window is generous.
-    if s.len() > 20_000 {
-        let min_keep = id.saturating_sub(10_000);
-        s.retain(|k, _| *k >= min_keep);
-    }
-    s.insert(id, Entry { url: url.to_string(), len, mime: mime.to_string() });
-    id
+    p.table.lock().register(url, len, mime)
 }
 
 /// Returns a local URL that serves `url` to mpv. Non-googlevideo URLs pass through.
@@ -386,76 +514,30 @@ fn hls_attr(line: &str, key: &str) -> Option<String> {
 /// full master (often 30+ playlists) delays the start by many seconds.
 fn rewrite_master(p: &Proxy, text: &str, max_height: u32, audio_name: Option<&str>) -> String {
     let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    let mut header = Vec::new();
-    let mut medias = Vec::new();
-    let mut variants: Vec<(&str, &str)> = Vec::new();
-    let mut i = 0;
-    while i < lines.len() {
-        let l = lines[i];
-        if l.starts_with("#EXT-X-STREAM-INF") {
-            if let Some(u) = lines.get(i + 1).filter(|u| !u.starts_with('#')) {
-                variants.push((l, u));
-                i += 2;
-                continue;
-            }
-        } else if l.starts_with("#EXT-X-MEDIA") {
-            medias.push(l);
-        } else if l.starts_with("#EXT-X-I-FRAME-STREAM-INF") || !l.starts_with('#') {
-            // i-frame playlists aren't needed for playback
-        } else {
-            header.push(l);
-        }
-        i += 1;
-    }
-    let class = |l: &str| -> u32 {
-        hls_attr(l, "RESOLUTION")
-            .and_then(|r| r.split_once('x').and_then(|(w, h)| Some(crate::api::streams::quality_class(w.parse().ok()?, h.parse().ok()?))))
-            .unwrap_or(0)
+    let Some((inf, uri, audio)) = select_master_variant(&lines, max_height, audio_name) else {
+        return rewrite_playlist(p, text, max_height);
     };
-    let pref = crate::store::settings_snapshot().codec_pref.clone();
-    let codec_rank = |l: &str| -> u32 {
-        let c = hls_attr(l, "CODECS").unwrap_or_default().to_lowercase();
-        let kind = if c.contains("av01") { "av1" } else if c.contains("vp09") || c.contains("vp9") { "vp9" } else { "h264" };
-        if kind == pref { 3 } else if kind == "h264" { 2 } else { 1 }
-    };
-    let bw = |l: &str| hls_attr(l, "BANDWIDTH").and_then(|b| b.parse::<u64>().ok()).unwrap_or(0);
-    let fits: Vec<&(&str, &str)> = variants.iter().filter(|(l, _)| max_height == 0 || class(l) <= max_height).collect();
-    let chosen = if fits.is_empty() {
-        variants.iter().min_by_key(|(l, _)| (class(l), bw(l)))
-    } else {
-        fits.into_iter().max_by_key(|(l, _)| (class(l), !crate::api::streams::is_hdr_codecs(&hls_attr(l, "CODECS").unwrap_or_default()), codec_rank(l), bw(l)))
-    };
-    let Some((inf, uri)) = chosen else { return rewrite_playlist(p, text, max_height) };
     let local_pl = |u: &str| format!("http://127.0.0.1:{}/h/{}?max=0", p.port, register(p, u, None, HLS));
     let mut out = String::new();
-    for h in header {
-        out.push_str(h);
-        out.push('\n');
-    }
-    if let Some(group) = hls_attr(inf, "AUDIO") {
-        let in_group: Vec<&&str> = medias
-            .iter()
-            .filter(|m| hls_attr(m, "TYPE").as_deref() == Some("AUDIO") && hls_attr(m, "GROUP-ID").as_deref() == Some(group.as_str()))
-            .collect();
-        // the requested track, else the original, else the default, else the first
-        let name_of = |m: &str| crate::api::streams::hls_media_name(m).unwrap_or_default();
-        let audio = audio_name
-            .and_then(|want| in_group.iter().find(|m| name_of(m) == want))
-            .or_else(|| in_group.iter().find(|m| name_of(m).to_lowercase().contains("original")))
-            .or_else(|| in_group.iter().find(|m| hls_attr(m, "DEFAULT").as_deref() == Some("YES")))
-            .or_else(|| in_group.first())
-            .copied();
-        if let Some(m) = audio {
-            match (m.find("URI=\""), hls_attr(m, "URI")) {
-                (Some(i), Some(u)) => {
-                    out.push_str(&m[..i + 5]);
-                    out.push_str(&local_pl(&u));
-                    out.push_str(&m[i + 5 + u.len()..]);
-                }
-                _ => out.push_str(m),
-            }
+    for l in &lines {
+        if !l.starts_with("#EXT-X-STREAM-INF")
+            && !l.starts_with("#EXT-X-MEDIA")
+            && !l.starts_with("#EXT-X-I-FRAME-STREAM-INF")
+            && l.starts_with('#')
+        {
+            out.push_str(l);
             out.push('\n');
         }
+    }
+    if let Some((m, u)) = audio {
+        if let Some(i) = m.find("URI=\"") {
+            out.push_str(&m[..i + 5]);
+            out.push_str(&local_pl(&u));
+            out.push_str(&m[i + 5 + u.len()..]);
+        } else {
+            out.push_str(m);
+        }
+        out.push('\n');
     }
     out.push_str(inf);
     out.push('\n');
@@ -532,13 +614,15 @@ fn serve_playlist(conn: &mut TcpStream, p: &Proxy, url: &str, max_height: u32, a
     if text.is_none() {
         text = take_opening(url).and_then(|(body, _)| String::from_utf8(body).ok());
         for attempt in (0..3u64).take_while(|_| text.is_none()) {
-            if let Ok(mut r) = agent().get(url).header("User-Agent", crate::api::http::BROWSER_UA).call() {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            if let Ok(mut r) = agent(url).get(url).header("User-Agent", crate::api::http::BROWSER_UA).call() {
                 if r.status().as_u16() < 400 {
                     text = r.body_mut().with_config().limit(16 << 20).read_to_string().ok();
                     break;
                 }
             }
-            std::thread::sleep(std::time::Duration::from_millis(300 * (attempt + 1)));
         }
         if let Some(ref t) = text {
             if t.contains("#EXT-X-STREAM-INF") || t.contains("#EXT-X-ENDLIST") {
@@ -547,7 +631,10 @@ fn serve_playlist(conn: &mut TcpStream, p: &Proxy, url: &str, max_height: u32, a
         }
     }
     let Some(text) = text else {
-        conn.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+        // A DPI-shaped link can stall TLS/connect past every retry: let mpv's libcurl
+        // try the CDN URL directly instead of failing immediately with 502.
+        write!(conn, "HTTP/1.1 302 Found\r\nLocation: {url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+        conn.flush()?;
         return Ok(false);
     };
     let body = if text.contains("#EXT-X-STREAM-INF") { rewrite_master(p, &text, max_height, audio) } else { rewrite_playlist(p, &text, max_height) };
@@ -579,7 +666,8 @@ fn serve_pass(conn: &mut TcpStream, url: &str, range: Option<(u64, Option<u64>)>
         }
     }
     let Some(r) = open_pass(url, range) else {
-        conn.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+        write!(conn, "HTTP/1.1 302 Found\r\nLocation: {url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+        conn.flush()?;
         return Ok(false);
     };
     let status = r.status().as_u16();
@@ -652,9 +740,9 @@ fn serve_pass(conn: &mut TcpStream, url: &str, range: Option<(u64, Option<u64>)>
 fn open_pass(url: &str, range: Option<(u64, Option<u64>)>) -> Option<ureq::http::Response<ureq::Body>> {
     for attempt in 0..3u64 {
         if attempt > 0 {
-            std::thread::sleep(Duration::from_millis(300 * attempt));
+            std::thread::sleep(Duration::from_millis(200));
         }
-        let mut req = agent().get(url).header("User-Agent", crate::api::http::BROWSER_UA);
+        let mut req = agent(url).get(url).header("User-Agent", crate::api::http::BROWSER_UA);
         if let Some((a, b)) = range {
             let rg = match b {
                 Some(b) => format!("bytes={a}-{b}"),
@@ -675,8 +763,8 @@ fn is_loopback(url: &str) -> bool {
     url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:") || url.starts_with("http://[::1]:")
 }
 
-fn agent() -> &'static ureq::Agent {
-    crate::api::http::shared_agent()
+fn agent(url: &str) -> ureq::Agent {
+    crate::api::http::proxy_agent(url)
 }
 
 /// Learns the total size with a 1-byte request when the API didn't provide it.
@@ -689,7 +777,7 @@ fn probe_len(url: &str) -> Option<u64> {
 type RangeResponse = Result<ureq::http::Response<ureq::Body>, ureq::Error>;
 
 fn fetch_range(url: &str, start: u64, end: u64) -> RangeResponse {
-    agent().get(url).header("User-Agent", crate::api::http::BROWSER_UA).header("Range", &format!("bytes={start}-{end}")).call()
+    agent(url).get(url).header("User-Agent", crate::api::http::BROWSER_UA).header("Range", &format!("bytes={start}-{end}")).call()
 }
 
 /// The response when it carries the range's bytes (206, or 200 for a whole small file).
@@ -758,7 +846,7 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
         }
         let lookup = |rest: &str| -> Option<String> {
             let id: u64 = rest.split('?').next()?.parse().ok()?;
-            p.streams.lock().get(&id).map(|e| e.url.clone())
+            p.table.lock().get_url(id)
         };
         if let Some(rest) = path.strip_prefix("/h/") {
             let query = rest.split_once('?').map(|q| q.1).unwrap_or("");
@@ -791,7 +879,7 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
             continue;
         }
         let id: Option<u64> = path.strip_prefix("/s/").and_then(|s| s.parse().ok());
-        let entry = id.and_then(|id| p.streams.lock().get(&id).map(|e| (e.url.clone(), e.len, e.mime.clone())));
+        let entry = id.and_then(|id| p.table.lock().get_stream(id));
         let Some((url, mut len, mime)) = entry else {
             conn.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
             return Ok(());
@@ -799,9 +887,7 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
         if len.is_none() {
             len = probe_len(&url);
             if let (Some(id), Some(l)) = (id, len) {
-                if let Some(e) = p.streams.lock().get_mut(&id) {
-                    e.len = Some(l);
-                }
+                p.table.lock().set_len(id, l);
             }
         }
         let Some(total) = len else {
@@ -1225,5 +1311,131 @@ mod range_prefetch_tests {
         srv2.join().unwrap();
         let out2_s = String::from_utf8(out2).unwrap();
         assert!(out2_s.starts_with("HTTP/1.1 502 Bad Gateway"), "{out2_s}");
+    }
+
+    #[test]
+    fn dead_pass_upstream_redirects_with_302_to_origin_url() {
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let p = proxy().unwrap();
+        let url = format!("http://{}/seg.m4s", upstream.local_addr().unwrap());
+        let id = register(p, &url, None, PASS);
+        let srv = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Some(mut sock) = accept_within(&upstream, 3) else { break };
+                let _ = request(&sock);
+                sock.write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            }
+        });
+        let mut client = TcpStream::connect(("127.0.0.1", p.port)).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(client, "GET /p/{id} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+        let mut out = Vec::new();
+        client.read_to_end(&mut out).unwrap();
+        srv.join().unwrap();
+        let out_s = String::from_utf8(out).unwrap();
+        assert!(out_s.starts_with("HTTP/1.1 302 Found"), "{out_s}");
+        assert!(out_s.contains(&format!("Location: {url}\r\n")), "{out_s}");
+    }
+}
+
+#[cfg(test)]
+mod live_hls_table_tests {
+    use super::*;
+
+    fn test_proxy() -> Proxy {
+        Proxy { port: 12345, table: Mutex::new(StreamTable::default()) }
+    }
+
+    #[test]
+    fn live_playlist_reloads_deduplicate_and_never_evict_playlists() {
+        let p = test_proxy();
+        let master = "https://manifest.googlevideo.com/api/manifest/hls_variant/master.m3u8";
+        let media = "https://manifest.googlevideo.com/api/manifest/hls_playlist/live720.m3u8";
+        let master_id = register(&p, master, None, HLS);
+        let media_id = register(&p, media, None, HLS);
+
+        let mut reload0_seg0 = None;
+        let mut reload0_seg1 = None;
+        for reload in 0..50usize {
+            assert_eq!(p.table.lock().get_url(media_id).as_deref(), Some(media));
+            let mut playlist = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:5\n");
+            for seg in reload..(reload + 720) {
+                playlist.push_str("#EXTINF:5.0,\n");
+                playlist.push_str(&format!("https://rr1.googlevideo.com/videoplayback/sq/{seg}/file/seg.ts\n"));
+            }
+            let rewritten = rewrite_playlist(&p, &playlist, 0);
+            if reload == 0 {
+                let mut lines = rewritten.lines().filter(|l| l.contains("/p/"));
+                reload0_seg0 = lines.next().map(str::to_owned);
+                reload0_seg1 = lines.next().map(str::to_owned);
+            } else if reload == 1 {
+                let lines: Vec<&str> = rewritten.lines().filter(|l| l.contains("/p/")).collect();
+                assert_eq!(lines.len(), 720);
+                assert_eq!(Some(lines[0].to_string()), reload0_seg1);
+                assert_ne!(Some(lines[0].to_string()), reload0_seg0);
+            }
+        }
+
+        let mut table = p.table.lock();
+        assert_eq!(table.streams.len(), 771);
+        let indexed: usize = table.by_key.values().map(HashMap::len).sum();
+        assert_eq!(indexed, table.streams.len());
+        assert_eq!(table.get_url(master_id).as_deref(), Some(master));
+        assert_eq!(table.get_url(media_id).as_deref(), Some(media));
+    }
+
+    #[test]
+    fn long_vod_keeps_every_segment_of_its_video_and_audio_playlists() {
+        let p = test_proxy();
+        let playlist = |itag: u32| {
+            let mut text = String::from("#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-TARGETDURATION:7\n");
+            for sq in 0..11_068 {
+                text.push_str(&format!("#EXTINF:5.333333,\nhttps://rr1.googlevideo.com/videoplayback/itag/{itag}/sq/{sq}/file/seg.ts\n"));
+            }
+            text.push_str("#EXT-X-ENDLIST\n");
+            text
+        };
+        let video = rewrite_playlist(&p, &playlist(311), 0);
+        let audio = rewrite_playlist(&p, &playlist(234), 0);
+        let mut table = p.table.lock();
+        for line in video.lines().chain(audio.lines()).filter(|l| l.contains("/p/")) {
+            let id: u64 = line.rsplit('/').next().and_then(|n| n.parse().ok()).unwrap();
+            assert!(table.get_url(id).is_some(), "segment {line} was evicted");
+        }
+    }
+
+    #[test]
+    fn hls_cap_evicts_least_recently_used_playlists_and_keeps_index_in_sync() {
+        let p = test_proxy();
+        let active = "https://manifest.googlevideo.com/api/manifest/hls_playlist/active.m3u8";
+        let active_id = register(&p, active, None, HLS);
+        let mut stale_ids = Vec::with_capacity(MAX_HLS_ENTRIES + 50);
+        for i in 0..(MAX_HLS_ENTRIES + 50) {
+            stale_ids.push(register(&p, &format!("https://manifest.googlevideo.com/api/manifest/hls_playlist/old{i}.m3u8"), None, HLS));
+        }
+        assert_eq!(p.table.lock().get_url(active_id).as_deref(), Some(active));
+        for seg in 0..MAX_ENTRIES {
+            register(&p, &format!("https://rr1.googlevideo.com/videoplayback/seg/{seg}.ts"), None, PASS);
+        }
+        let mut table = p.table.lock();
+        assert_eq!(table.streams.values().filter(|e| e.mime == HLS).count(), MAX_HLS_ENTRIES);
+        assert!(table.streams.len() <= MAX_ENTRIES);
+        let indexed: usize = table.by_key.values().map(HashMap::len).sum();
+        assert_eq!(indexed, table.streams.len());
+        assert_eq!(table.get_url(active_id).as_deref(), Some(active));
+        assert!(table.get_url(stale_ids[0]).is_none());
+    }
+
+    #[test]
+    fn register_deduplicates_by_url_and_mime_and_fills_missing_length() {
+        let p = test_proxy();
+        let url = "https://rr1.googlevideo.com/videoplayback?id=1";
+        let id_pass = register(&p, url, None, PASS);
+        let id_pass_again = register(&p, url, Some(4096), PASS);
+        let id_hls = register(&p, url, None, HLS);
+        assert_eq!(id_pass, id_pass_again);
+        assert_ne!(id_pass, id_hls);
+        let mut table = p.table.lock();
+        assert_eq!(table.get_stream(id_pass).map(|(_, l, _)| l), Some(Some(4096)));
     }
 }

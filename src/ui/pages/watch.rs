@@ -104,7 +104,11 @@ impl WatchPage {
             }
             match ev {
                 PlayerEvent::Ended => this.on_ended(cx),
-                PlayerEvent::Ambient => cx.notify(),
+                PlayerEvent::Ambient => {
+                    if store::settings_snapshot().ambient_mode {
+                        cx.notify();
+                    }
+                }
                 _ => {}
             }
         });
@@ -255,7 +259,7 @@ impl WatchPage {
     }
 
     fn make_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let signed_in = crate::api::auth::signed_in();
+        let signed_in = crate::api::auth::signed_in() || crate::api::web::connected();
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(if signed_in { "Chat…" } else { "Sign in to chat" }));
         let sub = cx.subscribe_in(&input, window, |this: &mut Self, st, ev: &InputEvent, window, cx| {
             if let InputEvent::PressEnter { .. } = ev {
@@ -350,7 +354,7 @@ impl WatchPage {
         if text.is_empty() {
             return;
         }
-        if !crate::api::auth::signed_in() {
+        if !crate::api::auth::signed_in() && !crate::api::web::connected() {
             toast(cx, "Sign in to chat");
             return;
         }
@@ -423,7 +427,7 @@ impl WatchPage {
         if chat.hidden {
             return Some(panel.into_any_element());
         }
-        let mut list = div().id("chat-list").h(px(440.)).overflow_y_scroll().track_scroll(&chat.scroll).flex().flex_col().gap_1().px_3().py_2();
+        let mut list = div().id("chat-list").min_h(px(280.)).h(px(440.)).max_h(px(520.)).overflow_y_scroll().track_scroll(&chat.scroll).flex().flex_col().gap_1().px_3().py_2();
         if chat.messages.is_empty() {
             list = list.child(div().py_6().flex().justify_center().text_sm().text_color(p.text2).child(chat.error.clone().unwrap_or_else(|| "Loading chat…".into())));
         }
@@ -467,7 +471,7 @@ impl WatchPage {
         if let (Some(e), false) = (&chat.error, chat.messages.is_empty()) {
             list = list.child(div().py_2().text_xs().text_color(p.text3).child(e.clone()));
         }
-        let signed_in = crate::api::auth::signed_in();
+        let signed_in = crate::api::auth::signed_in() || crate::api::web::connected();
         let input_row = div()
             .flex()
             .items_center()
@@ -485,7 +489,7 @@ impl WatchPage {
                     }
                 })))
             });
-        panel = panel.child(nested_scroll("chat-wrap", list)).child(input_row);
+        panel = panel.child(nested_scroll("chat-wrap", list).min_h_0()).child(input_row);
         Some(panel.into_any_element())
     }
 
@@ -511,7 +515,7 @@ impl WatchPage {
         }
         cx.spawn(async move |this, cx| {
             let id2 = id.clone();
-            let info_f = blocking(move || innertube::watch_next(&id2, pid.as_deref()));
+            let info_f = blocking(move || innertube::watch_page(&id2, pid.as_deref()));
             let id_orig = id.clone();
             let orig_f = blocking(move || services::resolve_original_title(&id_orig));
             let (info, orig_title) = futures::join!(info_f, orig_f);
@@ -592,7 +596,7 @@ impl WatchPage {
         let s = store::settings_snapshot();
         let looping = self.player.read(cx).loop_video;
         if !looping && s.exit_fullscreen_at_end && cx.global::<UiState>().fullscreen {
-            if let Some(w) = cx.active_window() {
+            if let Some(w) = crate::ui::pip::main_window(cx).or_else(|| cx.active_window()) {
                 let _ = w.update(cx, |_, window, cx| crate::ui::app::toggle_fullscreen(window, cx));
             }
         }
@@ -850,19 +854,26 @@ impl WatchPage {
                             .child(pill("w-share", Some("share-2"), "Share", cx).on_click(move |_, _, cx| {
                                 copy_to_clipboard(format!("https://youtu.be/{share_id}"), cx)
                             }))
-                            .child(pill("w-dl", Some("download"), "Download", cx).on_click(move |ev, window, cx| {
-                                let items: Vec<MenuItem> = crate::downloads::FORMATS
-                                    .iter()
-                                    .map(|(f, label)| {
-                                        let v = v_dl.clone();
-                                        let f = f.to_string();
-                                        MenuItem::new(if f == "audio" { "music" } else { "film" }, *label, move |_, cx| {
-                                            crate::downloads::start(v.clone(), Some(f.clone()), cx)
+                            .child({
+                                let (dl_icon, dl_label) = match crate::downloads::video_state(&w.id, cx) {
+                                    Some(true) => ("check", "Downloaded"),
+                                    Some(false) => ("download", "Downloading…"),
+                                    None => ("download", "Download"),
+                                };
+                                pill("w-dl", Some(dl_icon), dl_label, cx).on_click(move |ev, window, cx| {
+                                    let items: Vec<MenuItem> = crate::downloads::FORMATS
+                                        .iter()
+                                        .map(|(f, label)| {
+                                            let v = v_dl.clone();
+                                            let f = f.to_string();
+                                            MenuItem::new(if f == "audio" { "music" } else { "film" }, *label, move |_, cx| {
+                                                crate::downloads::start(v.clone(), Some(f.clone()), cx)
+                                            })
                                         })
-                                    })
-                                    .collect();
-                                open_menu(ev.position(), items, window, cx);
-                            }))
+                                        .collect();
+                                    open_menu(ev.position(), items, window, cx);
+                                })
+                            })
                             .child(pill("w-save", Some("bookmark"), "Save", cx).on_click(move |_, window, cx| {
                                 crate::ui::app::open_save_dialog(v_save.clone(), window, cx)
                             }))

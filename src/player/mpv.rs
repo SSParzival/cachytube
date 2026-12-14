@@ -237,6 +237,7 @@ const OBSERVED: &[(&str, c_int)] = &[
     ("dwidth", MPV_FORMAT_DOUBLE),
     ("dheight", MPV_FORMAT_DOUBLE),
     ("core-idle", MPV_FORMAT_FLAG),
+    ("container-fps", MPV_FORMAT_DOUBLE),
 ];
 
 struct Handle(*mut mpv_handle);
@@ -590,6 +591,10 @@ impl Mpv {
 
     pub fn take_frame(&self) -> Option<VideoFrame> {
         self.render.frame.lock().take()
+    }
+
+    pub fn presented_frames(&self) -> u64 {
+        self.render.serial.load(Ordering::Relaxed)
     }
 
     /// Queues a command without waiting for mpv. Ok only means it was queued: mpv answers

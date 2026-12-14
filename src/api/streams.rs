@@ -69,6 +69,47 @@ pub fn prewarm_visitor() {
 }
 
 fn resolve(video_id: &str) -> Result<StreamInfo> {
+    match resolve_once(video_id) {
+        Err(e) if bot_check(&format!("{e:#}")) => with_other_family(video_id, e),
+        other => other,
+    }
+}
+
+/// "Sign in to confirm you're not a bot": YouTube flagged this network's address.
+fn bot_check(error: &str) -> bool {
+    error.to_ascii_lowercase().contains("not a bot")
+}
+
+/// YouTube's bot check is per address: on some networks it refuses a video over
+/// IPv6 and plays it over IPv4, or the other way round. Tries the other family
+/// once; when that plays, the rest of the session stays on it.
+fn with_other_family(video_id: &str, first: anyhow::Error) -> Result<StreamInfo> {
+    static SWITCHING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let before = http::family(&crate::store::settings_snapshot());
+    let _guard = SWITCHING.lock();
+    if http::family(&crate::store::settings_snapshot()) != before {
+        return resolve_once(video_id).map_err(|_| first);
+    }
+    if !http::switch_family() {
+        return Err(first);
+    }
+    let after = http::family(&crate::store::settings_snapshot());
+    match resolve_once(video_id) {
+        Ok(info) => {
+            eprintln!("[streams] bot check on {before:?}; {video_id} plays on {after:?}, which new requests now use");
+            Ok(info)
+        }
+        Err(e) => {
+            http::switch_family();
+            if crate::perf::on() {
+                eprintln!("[streams] {after:?} refused {video_id} too: {e:#}");
+            }
+            Err(first)
+        }
+    }
+}
+
+fn resolve_once(video_id: &str) -> Result<StreamInfo> {
     let mode = crate::store::settings_snapshot().stream_backend.clone();
     match mode.as_str() {
         "ytdlp" => ytdlp_streams(video_id),
@@ -360,6 +401,22 @@ fn hls_client(video_id: &str, c: HlsClient) -> Result<StreamInfo> {
     if !master_text.contains("#EXTM3U") {
         return Err(anyhow!("{label}: invalid HLS manifest"));
     }
+    if !info.is_live {
+        // YouTube sometimes serves a manifest whose audio playlists answer 404; mpv
+        // would play the picture silently. Validate once and cache in the proxy (0 RTT).
+        if let Some(audio_uri) = probe_hls_audio_uri(&master_text) {
+            match http::get_text(audio_uri) {
+                Ok(audio_text) if audio_text.contains("#EXTM3U") => {
+                    crate::player::proxy::cache_playlist(audio_uri, audio_text);
+                }
+                Ok(_) => return Err(anyhow!("{label}: HLS audio playlist unavailable")),
+                Err(e) => {
+                    eprintln!("[streams] {video_id}: HLS audio playlist unusable: {e}");
+                    return Err(anyhow!("{label}: HLS audio playlist unavailable"));
+                }
+            }
+        }
+    }
     info.video = video;
     // audio renditions (dubbed tracks): only names, the proxy picks the playlist
     info.audio = audio;
@@ -370,6 +427,24 @@ fn hls_client(video_id: &str, c: HlsClient) -> Result<StreamInfo> {
         crate::player::proxy::cache_playlist(&hls, master_text);
     }
     Ok(info)
+}
+
+/// Picks the original (or first) audio rendition URI from an HLS master playlist
+/// to verify it exists before handing the manifest to mpv.
+fn probe_hls_audio_uri(master_text: &str) -> Option<&str> {
+    let media: Vec<&str> = master_text
+        .lines()
+        .filter(|l| l.starts_with("#EXT-X-MEDIA") && l.contains("TYPE=AUDIO") && l.contains("URI=\""))
+        .collect();
+    media
+        .iter()
+        .find(|l| {
+            l.contains("acont=original")
+                || l.contains("acont%3Doriginal")
+                || hls_media_name(l).is_some_and(|n| n.to_lowercase().contains("original"))
+        })
+        .or(media.first())
+        .and_then(|l| l.split("URI=\"").nth(1)?.split('"').next())
 }
 
 /// The variants of an HLS master playlist, as formats for the quality menu,
@@ -506,6 +581,10 @@ fn android_vr(video_id: &str) -> Result<StreamInfo> {
     }
     let mut info = parse_player(&r);
     info.source = "innertube";
+    if !info.video.is_empty() && info.audio.is_empty() && info.muxed.is_empty() && info.hls_url.is_none() {
+        eprintln!("[streams] Android VR: {video_id} has {} video formats but no audio", info.video.len());
+        return Err(anyhow!("Android VR: no audio formats"));
+    }
     Ok(info)
 }
 
@@ -553,6 +632,11 @@ fn parse_player(r: &Value) -> StreamInfo {
         description: s(&vd, "/shortDescription").unwrap_or_default(),
         is_live: vd.get("isLive").and_then(Value::as_bool).unwrap_or(false),
         hls_url: s(&sd, "/hlsManifestUrl"),
+        loudness_db: r.pointer("/playerConfig/audioConfig/loudnessDb").and_then(Value::as_f64),
+        is_music: r
+            .pointer("/microformat/playerMicroformatRenderer/category")
+            .and_then(Value::as_str)
+            .map(|c| c == "Music"),
         ..Default::default()
     };
     for f in sd.get("adaptiveFormats").and_then(Value::as_array).into_iter().flatten() {
@@ -693,8 +777,8 @@ pub fn ytdlp_streams(video_id: &str) -> Result<StreamInfo> {
     if let Some(p) = crate::store::proxy_setting() {
         cmd.arg("--proxy").arg(p);
     }
-    if crate::store::settings_snapshot().ipv4_only {
-        cmd.arg("--force-ipv4");
+    if let Some(flag) = http::ytdlp_family_arg() {
+        cmd.arg(flag);
     }
     cmd.arg(format!("https://www.youtube.com/watch?v={video_id}"));
     hide_window(&mut cmd);
@@ -870,6 +954,39 @@ pub fn mpv_source(video: Option<&StreamFormat>, audio: Option<&StreamFormat>, du
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_static_loudness_and_music_category_from_player_response() {
+        let r = serde_json::json!({
+            "playerConfig": {"audioConfig": {"loudnessDb": 7.57}},
+            "microformat": {"playerMicroformatRenderer": {"category": "Music"}},
+            "streamingData": {"adaptiveFormats": [], "formats": []}
+        });
+        let info = parse_player(&r);
+        assert_eq!(info.loudness_db, Some(7.57));
+        assert_eq!(info.is_music, Some(true));
+
+        let r2 = serde_json::json!({
+            "microformat": {"playerMicroformatRenderer": {"category": "Gaming"}},
+            "streamingData": {}
+        });
+        let info2 = parse_player(&r2);
+        assert_eq!(info2.loudness_db, None);
+        assert_eq!(info2.is_music, Some(false));
+    }
+
+    #[test]
+    fn bot_check_matches_sign_in_prompt_and_probe_picks_original_audio() {
+        assert!(bot_check("Sign in to confirm you're not a bot"));
+        assert!(!bot_check("Video unavailable"));
+        let master = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a1\",NAME=\"English\",URI=\"https://cdn.test/en.m3u8\"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a1\",NAME=\"Japanese (original)\",URI=\"https://cdn.test/ja.m3u8\"
+";
+        assert_eq!(probe_hls_audio_uri(master), Some("https://cdn.test/ja.m3u8"));
+        assert_eq!(probe_hls_audio_uri("#EXTM3U\n"), None);
+    }
 
     #[test]
     fn hdr_codecs() {

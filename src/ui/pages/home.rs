@@ -80,6 +80,11 @@ impl HomePage {
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
+        if store::settings_snapshot().hide_home_feed {
+            self.items = Load::Ready(Vec::new());
+            self.continuation = None;
+            return;
+        }
         self.items = Load::Loading;
         self.continuation = None;
         self.serial += 1;
@@ -188,6 +193,7 @@ impl HomePage {
                 crate::perf::mark("home feed fetched");
                 match res {
                     Ok((items, cont)) => {
+                        let items = crate::recommend::spread_by_channel(items);
                         if !items.is_empty() {
                             save_home(&items);
                         }
@@ -254,32 +260,36 @@ impl Render for HomePage {
         maybe_load_more(&self.scroll, &mut self.loading_more, has_more, cx, |this, cx| this.load_more(cx));
         let width = content_width(cx);
         let (_, card_w) = grid_columns(width, 300.0);
-        let body: AnyElement = match &self.items {
-            Load::Loading => spinner(cx).into_any_element(),
-            Load::Error(e) => error_state(e, cx).into_any_element(),
-            Load::Ready(items) => {
-                let items: Vec<Item> = items
-                    .iter()
-                    .filter(|i| match i {
-                        Item::Video(v) => !store::is_filtered(v, &s) && !(s.hide_watched_in_feed && is_fully_watched(&v.id, cx)),
-                        _ => true,
-                    })
-                    .cloned()
-                    .collect();
-                if items.is_empty() {
-                    empty_state("tv", "Nothing here yet", "", cx).into_any_element()
-                } else {
-                    let videos = items;
-                    let mut col = div().flex().flex_col().gap_8();
-                    let cards: Vec<AnyElement> = videos.iter().map(|i| grid_item(i, card_w, true, cx)).collect();
-                    let split = cards.len().min(12);
-                    let mut cards = cards.into_iter();
-                    col = col.child(grid(cards.by_ref().take(split).collect(), width));
-                    col = col.child(grid(cards.collect(), width));
-                    if self.loading_more {
-                        col = col.child(spinner(cx));
+        let body: AnyElement = if s.hide_home_feed {
+            empty_state("eye-off", "Home feed is hidden", "Turn off 'Hide home feed' in Settings to see recommendations again", cx).into_any_element()
+        } else {
+            match &self.items {
+                Load::Loading => spinner(cx).into_any_element(),
+                Load::Error(e) => error_state(e, cx).into_any_element(),
+                Load::Ready(items) => {
+                    let items: Vec<Item> = items
+                        .iter()
+                        .filter(|i| match i {
+                            Item::Video(v) => !store::is_filtered(v, &s) && !(s.hide_watched_in_feed && is_fully_watched(&v.id, cx)),
+                            _ => true,
+                        })
+                        .cloned()
+                        .collect();
+                    if items.is_empty() {
+                        empty_state("tv", "Nothing here yet", "", cx).into_any_element()
+                    } else {
+                        let videos = items;
+                        let mut col = div().flex().flex_col().gap_8();
+                        let cards: Vec<AnyElement> = videos.iter().map(|i| grid_item(i, card_w, true, cx)).collect();
+                        let split = cards.len().min(12);
+                        let mut cards = cards.into_iter();
+                        col = col.child(grid(cards.by_ref().take(split).collect(), width));
+                        col = col.child(grid(cards.collect(), width));
+                        if self.loading_more {
+                            col = col.child(spinner(cx));
+                        }
+                        col.into_any_element()
                     }
-                    col.into_any_element()
                 }
             }
         };

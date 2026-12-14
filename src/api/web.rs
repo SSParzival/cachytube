@@ -20,7 +20,55 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
-const WEB_VERSION: &str = "2.20251120.01.00";
+const WEB_VERSION: &str = "2.20261125.00.00";
+
+static WEB_CLIENT_VERSION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+static EXPIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn expired() -> bool {
+    EXPIRED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn mark_expired() {
+    EXPIRED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn web_client_version() -> String {
+    WEB_CLIENT_VERSION
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_else(|| WEB_VERSION.to_string())
+}
+
+#[cfg(test)]
+pub(crate) fn client_version_in(html: &str) -> Option<&str> {
+    const KEY: &str = "\"INNERTUBE_CLIENT_VERSION\":\"";
+    let start = html.find(KEY)? + KEY.len();
+    let end = html[start..].find('"')?;
+    let ver = &html[start..start + end];
+    if !ver.is_empty() && ver.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        Some(ver)
+    } else {
+        None
+    }
+}
+
+pub fn stats_www_host(url: &str) -> String {
+    if let Some(rest) = url.strip_prefix("https://s.youtube.com/") {
+        format!("https://www.youtube.com/{rest}")
+    } else if let Some(rest) = url.strip_prefix("https://m.youtube.com/") {
+        format!("https://www.youtube.com/{rest}")
+    } else {
+        url.to_string()
+    }
+}
+
+fn logged_out(v: &Value) -> bool {
+    v.pointer("/responseContext/mainAppWebResponseContext/loggedOut")
+        .and_then(Value::as_bool)
+        == Some(true)
+}
 const ORIGIN: &str = "https://www.youtube.com";
 const SIGN_IN_URL: &str = "https://accounts.google.com/ServiceLogin?service=youtube&uilel=3&passive=true&continue=https%3A%2F%2Fwww.youtube.com%2Fsignin%3Faction_handle_signin%3Dtrue%26app%3Ddesktop%26next%3Dhttps%253A%252F%252Fwww.youtube.com%252F";
 
@@ -60,6 +108,7 @@ pub fn disconnect() {
     let mut s = session().lock();
     *s = None;
     save(&s);
+    EXPIRED.store(false, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Stores a set of youtube.com cookies and checks they belong to a signed-in account.
@@ -83,6 +132,7 @@ fn connect(cookies: BTreeMap<String, String>) -> Result<String> {
         st.account = Some(name.clone());
     }
     save(&s);
+    EXPIRED.store(false, std::sync::atomic::Ordering::SeqCst);
     Ok(name)
 }
 
@@ -116,8 +166,9 @@ fn sapisid_auth() -> Option<String> {
 pub fn web_call(endpoint: &str, mut body: Value) -> Result<Value> {
     let cookie = cookie_header().ok_or_else(|| anyhow!("browser sign-in not connected"))?;
     let auth = sapisid_auth().ok_or_else(|| anyhow!("browser sign-in not connected"))?;
+    let ver = web_client_version();
     let st = crate::store::settings_snapshot();
-    body["context"] = json!({ "client": { "clientName": "WEB", "clientVersion": WEB_VERSION, "hl": st.language, "gl": st.region } });
+    body["context"] = json!({ "client": { "clientName": "WEB", "clientVersion": ver, "hl": st.language, "gl": st.region } });
     let (status, v) = http::post_json_status(
         &format!("https://www.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false"),
         &body,
@@ -130,10 +181,11 @@ pub fn web_call(endpoint: &str, mut body: Value) -> Result<Value> {
             ("X-Goog-AuthUser", "0"),
             ("X-Youtube-Bootstrap-Logged-In", "true"),
             ("X-Youtube-Client-Name", "1"),
-            ("X-Youtube-Client-Version", WEB_VERSION),
+            ("X-Youtube-Client-Version", &ver),
         ],
     )?;
-    if status == 401 || status == 403 {
+    if status == 401 || status == 403 || logged_out(&v) {
+        mark_expired();
         return Err(anyhow!("YouTube refused the browser session (HTTP {status}). Connect it again."));
     }
     if status >= 400 {
@@ -402,7 +454,11 @@ impl Watch {
             body["playbackContext"] = json!({ "contentPlaybackContext": { "signatureTimestamp": sts, "html5Preference": "HTML5_PREF_WANTS" } });
         }
         let r = web_call("player", body)?;
-        let url = |k: &str| r.pointer(&format!("/playbackTracking/{k}/baseUrl")).and_then(Value::as_str).map(str::to_string);
+        let url = |k: &str| {
+            r.pointer(&format!("/playbackTracking/{k}/baseUrl"))
+                .and_then(Value::as_str)
+                .map(stats_www_host)
+        };
         let playback = url("videostatsPlaybackUrl").ok_or_else(|| anyhow!("no playback tracking"))?;
         let watchtime = url("videostatsWatchtimeUrl").ok_or_else(|| anyhow!("no watchtime tracking"))?;
         let len = r
@@ -435,7 +491,7 @@ impl Watch {
             ("ver", "2".into()),
             ("cpn", self.cpn.clone()),
             ("c", "WEB".into()),
-            ("cver", WEB_VERSION.into()),
+            ("cver", web_client_version()),
             ("cplayer", "UNIPLAYER".into()),
             ("cbr", "Chrome".into()),
             ("cbrver", "140.0.0.0".into()),
@@ -585,7 +641,8 @@ fn is_youtube_https(url: &str) -> bool {
 
 #[cfg(test)]
 mod host_tests {
-    use super::is_youtube_https;
+    use super::{client_version_in, is_youtube_https, logged_out, stats_www_host};
+    use serde_json::json;
 
     #[::core::prelude::v1::test]
     fn only_youtube() {
@@ -595,5 +652,22 @@ mod host_tests {
         assert!(!is_youtube_https("https://youtube.com.evil.example/api"));
         assert!(!is_youtube_https("https://www.youtube.com@evil.example/api"));
         assert!(!is_youtube_https("https://evilyoutube.com/api"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn extracts_client_version_and_normalizes_stats_host() {
+        let html = r#"{"INNERTUBE_CLIENT_VERSION":"2.20261201.00.00","hl":"en"}"#;
+        assert_eq!(client_version_in(html), Some("2.20261201.00.00"));
+        assert_eq!(client_version_in("no version here"), None);
+        assert_eq!(
+            stats_www_host("https://s.youtube.com/api/stats/playback?v=1"),
+            "https://www.youtube.com/api/stats/playback?v=1"
+        );
+        assert_eq!(
+            stats_www_host("https://m.youtube.com/api/stats/watchtime?v=1"),
+            "https://www.youtube.com/api/stats/watchtime?v=1"
+        );
+        assert!(logged_out(&json!({ "responseContext": { "mainAppWebResponseContext": { "loggedOut": true } } })));
+        assert!(!logged_out(&json!({ "responseContext": { "mainAppWebResponseContext": { "loggedOut": false } } })));
     }
 }

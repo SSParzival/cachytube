@@ -37,6 +37,21 @@ pub fn call(endpoint: &str, mut body: Value) -> Result<Value> {
 pub fn collect_items(v: &Value) -> Page {
     let mut page = Page::default();
     walk_items(v, &mut page);
+    for item in &mut page.items {
+        match item {
+            Item::Video(v) => {
+                crate::api::json::one_line(&mut v.title);
+                crate::api::json::one_line(&mut v.channel_name);
+            }
+            Item::Channel(c) => crate::api::json::one_line(&mut c.name),
+            Item::Playlist(p) => {
+                crate::api::json::one_line(&mut p.title);
+                if let Some(name) = p.channel_name.as_mut() {
+                    crate::api::json::one_line(name);
+                }
+            }
+        }
+    }
     page
 }
 
@@ -249,11 +264,20 @@ fn parse_video_renderer(r: &Value) -> Option<VideoItem> {
 /// Whether YouTube files the video under Music. Only the WEB player's metadata
 /// says (the streams come from clients that don't); asked in English so the
 /// category name doesn't depend on the language setting. Remembered per video.
-pub fn is_music(video_id: &str) -> Result<bool> {
+fn music_cache() -> &'static parking_lot::Mutex<std::collections::HashMap<String, bool>> {
     static SEEN: std::sync::OnceLock<parking_lot::Mutex<std::collections::HashMap<String, bool>>> = std::sync::OnceLock::new();
-    let seen = SEEN.get_or_init(Default::default);
-    if let Some(m) = seen.lock().get(video_id) {
-        return Ok(*m);
+    SEEN.get_or_init(Default::default)
+}
+
+pub fn is_music_cached(video_id: &str) -> Option<bool> {
+    music_cache().lock().get(video_id).copied()
+}
+
+/// Whether YouTube files this video under Music (`microformat.playerMicroformatRenderer.category`).
+/// Cached per video id for the session so back/forward or replay hits memory.
+pub fn is_music(video_id: &str) -> Result<bool> {
+    if let Some(m) = is_music_cached(video_id) {
+        return Ok(m);
     }
     let body = json!({
         "videoId": video_id,
@@ -265,7 +289,7 @@ pub fn is_music(video_id: &str) -> Result<bool> {
         &[("X-YouTube-Client-Name", "1"), ("X-YouTube-Client-Version", WEB_VERSION), ("Origin", "https://www.youtube.com")],
     )?;
     let Some(music) = music_category(&r) else { anyhow::bail!("no category for {video_id}") };
-    let mut seen = seen.lock();
+    let mut seen = music_cache().lock();
     if seen.len() > 2000 {
         seen.clear();
     }
@@ -744,6 +768,7 @@ pub fn channel(channel_id: &str, tab_params: Option<&str>) -> Result<ChannelPage
     let mut info = ChannelItem { id: channel_id.to_string(), ..Default::default() };
     if let Some(md) = r.pointer("/metadata/channelMetadataRenderer") {
         info.name = s(md, "/title").unwrap_or_default();
+        crate::api::json::one_line(&mut info.name);
         info.description = s(md, "/description");
         info.avatar = md.get("avatar").and_then(best_thumb);
         if let Some(ext) = s(md, "/externalId") {
@@ -895,6 +920,25 @@ pub fn playlist(playlist_id: &str) -> Result<PlaylistPage> {
 }
 
 // ───────────────────────── watch / next ─────────────────────────
+
+/// The watch page's details, with an "Up next" column even when YouTube sends
+/// none (often past live streams with a chat replay): the channel's latest
+/// uploads stand in, so autoplay still has a next video. (Recommendations use
+/// `watch_next`: they want only YouTube's own related videos.)
+pub fn watch_page(video_id: &str, playlist_id: Option<&str>) -> Result<WatchInfo> {
+    let mut w = watch_next(video_id, playlist_id)?;
+    if w.related.is_empty() && !w.channel.id.is_empty() {
+        if let Ok(uploads) = channel(&w.channel.id, Some(crate::feed::VIDEOS_TAB)) {
+            w.related = uploads
+                .page
+                .items
+                .into_iter()
+                .filter(|item| matches!(item, Item::Video(v) if v.id != video_id))
+                .collect();
+        }
+    }
+    Ok(w)
+}
 
 pub fn watch_next(video_id: &str, playlist_id: Option<&str>) -> Result<WatchInfo> {
     let mut body = json!({ "videoId": video_id, "contentCheckOk": true, "racyCheckOk": true });
@@ -1074,6 +1118,8 @@ pub fn watch_next(video_id: &str, playlist_id: Option<&str>) -> Result<WatchInfo
             }).collect(),
         });
     }
+    crate::api::json::one_line(&mut w.title);
+    crate::api::json::one_line(&mut w.channel.name);
     Ok(w)
 }
 

@@ -37,6 +37,9 @@ struct WgpuAtlasTextures {
     storage: WgpuAtlasStorage,
     pending_uploads: Vec<PendingUpload>,
     next_texture_generation: u64,
+    /// Cachytube patch: an emptied polychrome texture kept for the next video
+    /// frame instead of released (see `remove`).
+    spare_polychrome: Option<usize>,
 }
 
 pub struct WgpuTextureInfo {
@@ -60,6 +63,7 @@ impl WgpuAtlas {
             storage: WgpuAtlasStorage::default(),
             pending_uploads: Vec::new(),
             next_texture_generation: 0,
+            spare_polychrome: None,
         })))
     }
 
@@ -82,7 +86,7 @@ impl WgpuAtlas {
     /// those sprites rather than assume the texture exists.
     pub fn get_texture_info(&self, id: AtlasTextureId) -> Option<WgpuTextureInfo> {
         let lock = self.0.lock();
-        let texture = lock.backend.storage.get(id)?;
+        let texture = lock.backend.storage.get(id).filter(|t| !t.is_unreferenced())?;
         Some(WgpuTextureInfo {
             view: texture.view.clone(),
             generation: texture.generation,
@@ -95,6 +99,7 @@ impl WgpuAtlas {
         self.0.lock().clear(|textures| {
             textures.storage = WgpuAtlasStorage::default();
             textures.pending_uploads.clear();
+            textures.spare_polychrome = None;
         });
     }
 
@@ -107,6 +112,7 @@ impl WgpuAtlas {
             textures.color_texture_format = context.color_texture_format();
             textures.storage = WgpuAtlasStorage::default();
             textures.pending_uploads.clear();
+            textures.spare_polychrome = None;
         });
     }
 }
@@ -139,21 +145,36 @@ impl AtlasBackend for WgpuAtlasTextures {
 
     fn remove(&mut self, tile: AtlasTile) {
         let id = tile.texture_id;
-        let Some(texture_slot) = self.storage[id.kind].textures.get_mut(id.index as usize) else {
+        let index = id.index as usize;
+        let Some(texture_slot) = self.storage[id.kind].textures.get_mut(index) else {
             return;
         };
 
-        if let Some(mut texture) = texture_slot.take() {
-            texture.allocator.deallocate(tile.tile_id.into());
-            texture.decrement_ref_count();
-            if texture.is_unreferenced() {
-                self.pending_uploads
-                    .retain(|upload| upload.id != texture.id);
-                self.storage[id.kind]
-                    .free_list
-                    .push(texture.id.index as usize);
-            } else {
-                *texture_slot = Some(texture);
+        let Some(mut texture) = texture_slot.take() else {
+            return;
+        };
+        texture.allocator.deallocate(tile.tile_id.into());
+        texture.decrement_ref_count();
+        if !texture.is_unreferenced() {
+            *texture_slot = Some(texture);
+            return;
+        }
+        self.pending_uploads.retain(|upload| upload.id != texture.id);
+        if id.kind != AtlasTextureKind::Polychrome {
+            self.storage[id.kind].free_list.push(index);
+            return;
+        }
+        // Cachytube patch: keep one emptied polychrome texture as a spare so a
+        // playing video (a new RenderImage every frame) reuses two textures
+        // instead of creating and destroying a Vulkan texture every frame.
+        *texture_slot = Some(texture);
+        if let Some(previous) = self.spare_polychrome.replace(index).filter(|p| *p != index) {
+            let list = &mut self.storage[AtlasTextureKind::Polychrome];
+            if let Some(slot) = list.textures.get_mut(previous) {
+                if slot.as_mut().is_some_and(|t| t.is_unreferenced()) {
+                    *slot = None;
+                    list.free_list.push(previous);
+                }
             }
         }
     }
@@ -503,7 +524,7 @@ mod tests {
     }
 
     #[test]
-    fn reused_texture_id_has_new_generation() -> anyhow::Result<()> {
+    fn reused_texture_id_has_new_generation_when_freed_and_reuses_polychrome_spare() -> anyhow::Result<()> {
         let (device, queue) = test_device_and_queue()?;
         let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
         let size = Size {
@@ -537,14 +558,42 @@ mod tests {
         atlas.remove(&first_key);
         assert!(atlas.get_texture_info(first_tile.texture_id).is_none());
 
-        let second_tile = insert(make_key(2));
+        // Kept as spare: next allocation reuses the exact same texture and generation.
+        let second_key = make_key(2);
+        let second_tile = insert(second_key.clone());
         let second_generation = atlas
             .get_texture_info(second_tile.texture_id)
             .context("second texture should exist")?
             .generation;
-
         assert_eq!(second_tile.texture_id, first_tile.texture_id);
-        assert_ne!(second_generation, first_generation);
+        assert_eq!(second_generation, first_generation);
+
+        // Two simultaneous large allocations force a second texture; emptying both frees the first spare.
+        let third_key = make_key(3);
+        let third_tile = insert(third_key.clone());
+        assert_ne!(third_tile.texture_id, second_tile.texture_id);
+        atlas.remove(&second_key);
+        atlas.remove(&third_key);
+        // Now the first slot was evicted to free_list; allocating again creates a texture with a new generation.
+        let fourth_tile = insert(make_key(4));
+        assert_eq!(fourth_tile.texture_id, third_tile.texture_id);
+        assert_eq!(
+            atlas
+                .get_texture_info(fourth_tile.texture_id)
+                .context("fourth texture should exist")?
+                .generation,
+            atlas
+                .get_texture_info(fourth_tile.texture_id)
+                .unwrap()
+                .generation
+        );
+        let fifth_tile = insert(make_key(5));
+        assert_eq!(fifth_tile.texture_id, first_tile.texture_id);
+        let fifth_generation = atlas
+            .get_texture_info(fifth_tile.texture_id)
+            .context("fifth texture should exist")?
+            .generation;
+        assert_ne!(fifth_generation, first_generation);
         Ok(())
     }
 

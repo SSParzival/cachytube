@@ -38,7 +38,11 @@ pub struct Player {
     pub cache_time: f64,
     pub volume: f64,
     pub muted: bool,
+    pub rotation: u16,
     pub speed: f64,
+    /// Frame rate of the file mpv plays, kept from `container-fps` so the quality
+    /// readout never queries mpv on every render.
+    pub fps: f64,
     pub eof: bool,
     /// a seek mpv hasn't finished: (target, when it was asked for)
     seek_target: Option<(f64, std::time::Instant)>,
@@ -61,8 +65,12 @@ pub struct Player {
     /// average colour of recent frames, for the ambient glow
     pub ambient: Option<Rgba>,
     ambient_tick: u32,
+    ambient_at: std::time::Instant,
+    /// Ignore stale frames up to this serial while switching/loading a new video.
+    hold_picture: Option<u64>,
     pub loop_video: bool,
     load_serial: u64,
+    speed_touched: bool,
     /// the source last handed to `loadfile`: a refusal for an older one is stale
     loaded_src: String,
     last_progress_save: f64,
@@ -379,7 +387,9 @@ impl Player {
             cache_time: 0.0,
             volume: s.volume,
             muted: false,
+            rotation: 0,
             speed: s.default_speed,
+            fps: 0.0,
             boost: None,
             eof: false,
             seek_target: None,
@@ -399,8 +409,11 @@ impl Player {
             annotations: Arc::new(Vec::new()),
             ambient: None,
             ambient_tick: 0,
+            ambient_at: std::time::Instant::now(),
+            hold_picture: None,
             loop_video: s.loop_video,
             load_serial: 0,
+            speed_touched: false,
             loaded_src: String::new(),
             last_progress_save: 0.0,
             storyboard: None,
@@ -572,11 +585,21 @@ impl Player {
                 let _g = scopeguard(move || crate::perf::add(&crate::perf::UI_HANDLE_US, t0.elapsed().as_micros() as u64));
                 if let Some(m) = &self.mpv {
                     if let Some(f) = m.take_frame() {
+                        if should_hold_frame(self.hold_picture, f.serial) {
+                            return;
+                        }
+                        self.hold_picture = None;
                         self.ambient_tick += 1;
-                        if self.ambient_tick % 12 == 1 && store::settings_snapshot().ambient_mode {
+                        let ambient_due =
+                            self.ambient.is_none() || self.ambient_at.elapsed() >= std::time::Duration::from_millis(900);
+                        if ambient_due && self.ambient_tick % 12 == 1 && store::settings_snapshot().ambient_mode {
                             if let Some(c) = average_color(&f.data, f.width, f.height) {
-                                let changed = self.ambient.map(|o| (o.r - c.r).abs() + (o.g - c.g).abs() + (o.b - c.b).abs() > 0.04).unwrap_or(true);
+                                let changed = self
+                                    .ambient
+                                    .map(|o| (o.r - c.r).abs() + (o.g - c.g).abs() + (o.b - c.b).abs() > 0.08)
+                                    .unwrap_or(true);
                                 if changed {
+                                    self.ambient_at = std::time::Instant::now();
                                     self.ambient = Some(c);
                                     cx.emit(PlayerEvent::Ambient);
                                 }
@@ -602,6 +625,12 @@ impl Player {
                 self.seek_target = None;
                 self.loading = false;
                 self.eof = false;
+                self.hold_picture = None;
+                if let Some(m) = &self.mpv {
+                    if let Some(fps) = m.get_f64("container-fps") {
+                        self.fps = fps;
+                    }
+                }
                 self.apply_caption();
                 cx.emit(PlayerEvent::Loaded);
                 cx.notify();
@@ -658,9 +687,12 @@ impl Player {
                     ("demuxer-cache-time", PropValue::Double(c)) => self.cache_time = c,
                     ("speed", PropValue::Double(s)) => self.speed = s,
                     ("volume", PropValue::Double(v)) => self.volume = v,
-                    ("mute", PropValue::Flag(m)) => self.muted = m,
+                    // a SponsorBlock mute segment isn't the user muting: keep `muted` the
+                    // user's own choice, or leaving the segment never unmutes (#322)
+                    ("mute", PropValue::Flag(m)) if !self.muted_by_sb => self.muted = m,
                     ("dwidth", PropValue::Double(w)) => self.video_size.0 = w,
                     ("dheight", PropValue::Double(h)) => self.video_size.1 = h,
+                    ("container-fps", PropValue::Double(fps)) => self.fps = fps,
                     _ => {}
                 }
                 if !quiet {
@@ -748,6 +780,7 @@ impl Player {
         // SponsorBlock
         let s = store::settings_snapshot();
         if !s.sponsorblock || self.segments.is_empty() {
+            self.set_muted_by_sb(false);
             return;
         }
         let mut prompt = None;
@@ -812,13 +845,17 @@ impl Player {
                 _ => {}
             }
         }
-        if in_mute != self.muted_by_sb {
-            self.muted_by_sb = in_mute;
+        self.set_muted_by_sb(in_mute);
+        self.sb_prompt = prompt;
+    }
+
+    fn set_muted_by_sb(&mut self, on: bool) {
+        if on != self.muted_by_sb {
+            self.muted_by_sb = on;
             if let Some(m) = &self.mpv {
-                m.set_flag("mute", in_mute || self.muted);
+                m.set_flag("mute", on || self.muted);
             }
         }
-        self.sb_prompt = prompt;
     }
 
     pub fn save_progress(&mut self, force: bool) {
@@ -912,7 +949,11 @@ impl Player {
         if let Some(Some(orig)) = services::original_title_cached(&video.id) {
             video.title = orig;
         }
+        if self.video.as_ref().is_none_or(|current| current.id != video.id) {
+            self.rotation = 0;
+        }
         self.load_serial += 1;
+        self.speed_touched = false;
         self.fallback_tried = false;
         let serial = self.load_serial;
         self.video = Some(video.clone());
@@ -925,9 +966,11 @@ impl Player {
         self.history_recorded = false;
         self.duration = video.duration_secs.unwrap_or(0) as f64;
         self.eof = false;
+        self.fps = 0.0;
         self.segments.clear();
         self.skipped.clear();
         self.sb_prompt = None;
+        self.set_muted_by_sb(false);
         self.streams = None;
         self.storyboard = None;
         self.chapters.clear();
@@ -942,6 +985,7 @@ impl Player {
         }
         if let Some(mpv) = &self.mpv {
             let _ = mpv.command(&["stop"]);
+            self.hold_picture = Some(mpv.presented_frames());
             mpv.set_flag("pause", start_paused);
             self.apply_buffer_mode();
         }
@@ -996,9 +1040,7 @@ impl Player {
         let opts_owned = need_mpv.then(|| mpv_options_for(&s, bg_init));
         cx.spawn(async move |this, cx| {
             let id2 = id.clone();
-            let id3 = id.clone();
             let streams_fut = blocking(move || streams::get_streams(&id2));
-            let music_fut = blocking(move || crate::api::innertube::is_music(&id3).ok());
             let mpv_fut = async move {
                 let Some(opts_owned) = opts_owned else { return None };
                 let (tx, rx) = futures::channel::mpsc::unbounded::<MpvEvent>();
@@ -1011,8 +1053,9 @@ impl Player {
                 .await;
                 Some((res, rx))
             };
-            let (res, mpv_res, music) = futures::join!(streams_fut, mpv_fut, music_fut);
+            let (res, mpv_res) = futures::join!(streams_fut, mpv_fut);
             let mut drop_mpv: Option<Arc<Mpv>> = None;
+            let mut check_music_bg = false;
             let updated = this.update(cx, |p, cx| {
                 if p.load_serial != serial {
                     if let Some((Ok(m), _)) = mpv_res {
@@ -1047,7 +1090,8 @@ impl Player {
                 match res {
                     Ok(info) => {
                         let info = Arc::new(info);
-                        let music = music.unwrap_or_else(|| crate::api::innertube::looks_like_music(&info.title, &info.author));
+                        let known_music = info.is_music.or_else(|| crate::api::innertube::is_music_cached(&id));
+                        let music = known_music.unwrap_or_else(|| crate::api::innertube::looks_like_music(&info.title, &info.author));
                         if p.duration <= 0.0 {
                             p.duration = info.length_secs as f64;
                         }
@@ -1068,7 +1112,7 @@ impl Player {
                             p.channel_id = Some(info.channel_id.clone());
                         }
                         p.storyboard = info.storyboard.clone();
-                        p.streams = Some(info);
+                        p.streams = Some(info.clone());
                         // default caption
                         let s = store::settings_snapshot();
                         p.caption = if s.captions_enabled {
@@ -1083,7 +1127,7 @@ impl Player {
                         // music always starts at 1x; otherwise the channel's or the default speed
                         // (a restored tab keeps the speed it had)
                         let speed = explicit_speed.unwrap_or_else(|| {
-                            if music || p.streams.as_ref().is_some_and(|i| i.is_live) {
+                            if music || info.is_live {
                                 return 1.0;
                             }
                             p.channel_id
@@ -1093,6 +1137,10 @@ impl Player {
                                 .unwrap_or(s.default_speed)
                         });
                         p.speed = speed;
+                        check_music_bg = known_music.is_none()
+                            && explicit_speed.is_none()
+                            && !info.is_live
+                            && (speed - 1.0).abs() > 0.001;
                         let keep_pause = p.paused;
                         p.load_current(resume, keep_pause, cx);
                     }
@@ -1103,8 +1151,16 @@ impl Player {
                 }
                 cx.notify();
             });
-            if updated.is_err() {
-                // Entity was dropped while loading; tear down any newly created mpv off-thread.
+            if updated.is_ok() && check_music_bg {
+                let id_music = id.clone();
+                if blocking(move || crate::api::innertube::is_music(&id_music).unwrap_or(false)).await {
+                    let _ = this.update(cx, |p, cx| {
+                        if p.load_serial == serial && !p.speed_touched {
+                            p.set_speed_live(1.0);
+                            cx.notify();
+                        }
+                    });
+                }
             }
             if let Some(extra) = drop_mpv {
                 crate::mem::drop_off_thread(extra);
@@ -1177,7 +1233,14 @@ impl Player {
         } else {
             let (v, a) = streams::pick_formats(&info, self.quality, &s.codec_pref, self.audio_track.as_deref());
             let v = if self.audio_only { None } else { v };
-            if v.is_none() && a.is_none() {
+            if v.is_some() && a.is_none() && !self.audio_only {
+                // a video-only URL plays silently: prefer a muxed or HLS source with sound
+                info.muxed
+                    .first()
+                    .map(|m| crate::player::proxy::local_url(&m.url, m.content_length, &m.mime))
+                    .or_else(|| info.hls_url.as_deref().map(|u| crate::player::proxy::local_hls(u, self.quality, self.audio_track.as_deref())))
+                    .or_else(|| streams::mpv_source(v, None, info.length_secs))
+            } else if v.is_none() && a.is_none() {
                 info.muxed.last().map(|m| crate::player::proxy::local_url(&m.url, m.content_length, &m.mime))
             } else {
                 streams::mpv_source(v, a, info.length_secs)
@@ -1188,8 +1251,10 @@ impl Player {
             self.loading = false;
             return;
         };
+        self.hold_picture = Some(mpv.presented_frames());
+        mpv.set("af", &audio_filter(s.normalize_volume, info.loudness_db));
         let was_paused = self.paused;
-        let mut opts = vec![format!("speed={}", self.speed)];
+        let mut opts = vec![format!("speed={}", self.speed), format!("video-rotate={}", self.rotation)];
         if info.hls_only && !info.is_live {
             // the proxy already picked one rendition: limit how much of its opening
             // segments libavformat reads before playback can start or resume
@@ -1258,6 +1323,7 @@ impl Player {
         self.loop_video = s.loop_video;
         if let Some(m) = &self.mpv {
             m.set("hwdec", if s.hwdec { HWDEC } else { "no" });
+            m.set("af", &audio_filter(s.normalize_volume, self.streams.as_ref().and_then(|i| i.loudness_db)));
         }
         self.apply_caption_style();
         if self.video.is_some() {
@@ -1386,6 +1452,25 @@ impl Player {
         streams::quality_class(self.video_size.0 as u32, self.video_size.1 as u32)
     }
 
+    /// Frame rate mpv is playing, cached from `container-fps`.
+    pub fn current_fps(&self) -> f64 {
+        self.fps
+    }
+
+    /// Highest frame rate offered at a quality class, for the quality menu.
+    pub fn quality_fps(&self, q: u32) -> f64 {
+        self.streams
+            .as_ref()
+            .map(|s| {
+                s.video
+                    .iter()
+                    .filter(|f| f.height > 0 && streams::fmt_class(f) == q)
+                    .map(|f| f.fps as f64)
+                    .fold(0.0, f64::max)
+            })
+            .unwrap_or(0.0)
+    }
+
     /// Playback details for the "Stats for nerds" overlay, read from mpv.
     pub fn stats(&self) -> Vec<(&'static str, String)> {
         let Some(m) = &self.mpv else { return Vec::new() };
@@ -1498,7 +1583,7 @@ impl Player {
     pub fn toggle_mute(&mut self) {
         self.muted = !self.muted;
         if let Some(m) = &self.mpv {
-            m.set_flag("mute", self.muted);
+            m.set_flag("mute", self.muted || self.muted_by_sb);
         }
     }
 
@@ -1525,16 +1610,36 @@ impl Player {
     }
 
     pub fn set_speed(&mut self, s: f64) {
+        self.set_speed_live(s);
+        self.save_speed();
+    }
+
+    /// Applies a speed without saving it: the slider calls this on every move.
+    pub(super) fn set_speed_live(&mut self, s: f64) {
         let s = (s * 100.0).round() / 100.0;
         let s = s.clamp(0.1, 5.0);
+        self.speed_touched = true;
+        self.boost = None;
         self.speed = s;
         if let Some(m) = &self.mpv {
             m.set_f64("speed", s);
         }
+    }
+
+    /// Remembers the current speed for the channel if enabled.
+    pub(super) fn save_speed(&self) {
         if store::settings_snapshot().remember_speed_per_channel {
             if let Some(c) = &self.channel_id {
-                store::set_channel_speed(c, s);
+                store::set_channel_speed(c, self.speed);
             }
+        }
+    }
+
+    pub fn set_rotation(&mut self, degrees: u16) {
+        let deg = normalize_rotation(degrees);
+        self.rotation = deg;
+        if let Some(mpv) = &self.mpv {
+            mpv.set("video-rotate", &deg.to_string());
         }
     }
 
@@ -1578,6 +1683,8 @@ impl Player {
         self.loading = false;
         self.sub_loaded = false;
         self.paused = true;
+        self.fps = 0.0;
+        self.set_muted_by_sb(false);
         self.queue.clear();
         self.queue_pos = None;
         self.chapters.clear();
@@ -1640,6 +1747,36 @@ impl<F: FnMut()> Drop for Guard<F> {
 }
 fn scopeguard<F: FnMut()>(f: F) -> Guard<F> {
     Guard(f)
+}
+
+/// YouTube reports how far a track sits above its playback reference. The
+/// player only turns loud tracks down; quiet ones play untouched, like on
+/// youtube.com. Positive `loudness_db` therefore becomes negative gain, and
+/// the result is capped so a bad value cannot silence playback.
+fn loudness_gain_db(loudness_db: Option<f64>) -> Option<f64> {
+    loudness_db.filter(|db| db.is_finite() && *db > 0.0).map(|db| -db.min(24.0))
+}
+
+/// mpv `af` chain for static loudness normalization.
+fn audio_filter(normalize: bool, loudness_db: Option<f64>) -> String {
+    normalize
+        .then(|| loudness_gain_db(loudness_db))
+        .flatten()
+        .map(|db| format!("volume={db:.2}dB"))
+        .unwrap_or_default()
+}
+
+fn should_hold_frame(hold: Option<u64>, serial: u64) -> bool {
+    hold.is_some_and(|held| serial <= held)
+}
+
+fn normalize_rotation(degrees: u16) -> u16 {
+    match degrees % 360 {
+        90 => 90,
+        180 => 180,
+        270 => 270,
+        _ => 0,
+    }
 }
 
 /// A `loadfile` option value that mpv takes verbatim (`%bytes%text`). Unquoted, a title
@@ -1825,5 +1962,30 @@ mod seek_tests {
             let encoded = super::mpv_verbatim(title);
             assert_eq!(encoded, format!("%{}%{title}", title.len()));
         }
+    }
+
+    #[test]
+    fn static_loudness_normalization_only_attenuates_loud_tracks() {
+        assert_eq!(super::audio_filter(false, Some(7.5)), "");
+        assert_eq!(super::audio_filter(true, Some(7.5)), "volume=-7.50dB");
+        assert_eq!(super::audio_filter(true, None), "");
+        assert_eq!(super::audio_filter(true, Some(-3.0)), "");
+        assert_eq!(super::audio_filter(true, Some(0.0)), "");
+        assert_eq!(super::audio_filter(true, Some(f64::NAN)), "");
+        assert_eq!(super::audio_filter(true, Some(40.0)), "volume=-24.00dB");
+    }
+
+    #[test]
+    fn frame_hold_gates_stale_frames_and_rotation_normalizes() {
+        assert!(!super::should_hold_frame(None, 1));
+        assert!(super::should_hold_frame(Some(10), 9));
+        assert!(super::should_hold_frame(Some(10), 10));
+        assert!(!super::should_hold_frame(Some(10), 11));
+        assert_eq!(super::normalize_rotation(0), 0);
+        assert_eq!(super::normalize_rotation(90), 90);
+        assert_eq!(super::normalize_rotation(180), 180);
+        assert_eq!(super::normalize_rotation(270), 270);
+        assert_eq!(super::normalize_rotation(360), 0);
+        assert_eq!(super::normalize_rotation(45), 0);
     }
 }

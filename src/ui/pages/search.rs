@@ -214,6 +214,7 @@ impl Render for SearchPage {
         };
         page_scroll("search-scroll", &self.scroll).child(
             div()
+                .w_full()
                 .flex()
                 .justify_center()
                 .px_6()

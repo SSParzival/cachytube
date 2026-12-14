@@ -2,7 +2,8 @@
 //!
 //! gpui keeps every image it has ever decoded unless an image cache is given, so
 //! browsing for a while grows memory without limit. This cache keeps recently
-//! shown images and frees the rest whenever the user moves to another page.
+//! shown images and frees the rest whenever the user moves to another page, and
+//! while one long page is scrolled, the images that went off screen.
 use gpui_kit::*;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -84,8 +85,50 @@ fn max_size(url: &str) -> (u32, u32) {
     if url.contains("ytimg.com/vi") || url.contains("dearrow-thumb.ajay.app/") { (480, 270) } else { (MAX_W, MAX_H) }
 }
 
+const MAX_CONCURRENT_DECODES: usize = 8;
+
+/// Bounds concurrent image downloads/decodes so fast scrolling through multi-column
+/// feeds never spikes peak RSS with dozens of simultaneous full-size RGBA buffers.
+struct DecodeGate {
+    max: usize,
+    active: parking_lot::Mutex<usize>,
+    cv: parking_lot::Condvar,
+}
+
+impl DecodeGate {
+    const fn new(max: usize) -> Self {
+        Self {
+            max,
+            active: parking_lot::Mutex::new(0),
+            cv: parking_lot::Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> DecodePermit<'_> {
+        let mut active = self.active.lock();
+        while *active >= self.max {
+            self.cv.wait(&mut active);
+        }
+        *active += 1;
+        DecodePermit(self)
+    }
+}
+
+struct DecodePermit<'a>(&'a DecodeGate);
+
+impl Drop for DecodePermit<'_> {
+    fn drop(&mut self) {
+        let mut active = self.0.active.lock();
+        *active = active.saturating_sub(1);
+        self.0.cv.notify_one();
+    }
+}
+
+static DECODE_GATE: DecodeGate = DecodeGate::new(MAX_CONCURRENT_DECODES);
+
 /// Downloads an image and decodes it (BGRA, like gpui), shrinking oversized ones.
 fn fetch_decode(url: &str) -> anyhow::Result<Arc<RenderImage>> {
+    let _permit = DECODE_GATE.acquire();
     let bytes = crate::api::http::get_bytes(url, &[])?;
     if let Some(frames) = animated(&bytes) {
         return Ok(Arc::new(RenderImage::new(frames)));
@@ -166,7 +209,11 @@ fn animated(bytes: &[u8]) -> Option<smallvec::SmallVec<[image::Frame; 1]>> {
 }
 
 /// Decoded images above this are freed, least recently shown first.
-const BUDGET_BYTES: usize = 64 * 1024 * 1024;
+const BUDGET_BYTES: usize = 48 * 1024 * 1024;
+
+/// On the current page, an image last drawn this long before the newest draw has
+/// scrolled off screen (everything on screen is drawn in the same frame).
+const OFF_SCREEN_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
 
 struct Entry {
     item: Slot,
@@ -174,6 +221,8 @@ struct Entry {
     used_gen: u64,
     /// render counter when it was last drawn (orders entries of the same generation)
     used_tick: u64,
+    /// when it was last drawn
+    used_at: std::time::Instant,
     bytes: usize,
 }
 
@@ -181,6 +230,10 @@ pub struct LruImageCache {
     items: HashMap<u64, Entry>,
     gen_: u64,
     tick: u64,
+    /// sum of `bytes` over `items`
+    total: usize,
+    /// a trim of the current page is scheduled
+    trim_pending: bool,
 }
 
 #[derive(Clone)]
@@ -188,7 +241,7 @@ pub struct Images(pub Entity<LruImageCache>);
 impl Global for Images {}
 
 pub fn init(cx: &mut App) -> Entity<LruImageCache> {
-    let e = cx.new(|_| LruImageCache { items: HashMap::new(), gen_: 0, tick: 0 });
+    let e = cx.new(|_| LruImageCache { items: HashMap::new(), gen_: 0, tick: 0, total: 0, trim_pending: false });
     cx.set_global(Images(e.clone()));
     // STREAMTUBE_IMAGE_STATS=<file>: write what the cache holds every few seconds (diagnostics)
     if let Some(path) = std::env::var_os("STREAMTUBE_IMAGE_STATS") {
@@ -230,41 +283,109 @@ fn size_of(img: &Arc<RenderImage>) -> usize {
 impl ImageCache for LruImageCache {
     fn load(&mut self, resource: &Resource, window: &mut Window, cx: &mut App) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
         self.tick += 1;
-        let (g, t) = (self.gen_, self.tick);
-        let e = self.items.entry(key(resource)).or_insert_with(|| Entry { item: Slot::new(resource, cx), used_gen: g, used_tick: t, bytes: 0 });
+        let (g, t, now) = (self.gen_, self.tick, std::time::Instant::now());
+        let e = self.items.entry(key(resource)).or_insert_with(|| Entry {
+            item: Slot::new(resource, cx),
+            used_gen: g,
+            used_tick: t,
+            used_at: now,
+            bytes: 0,
+        });
         e.used_gen = g;
         e.used_tick = t;
+        e.used_at = now;
         let r = e.item.use_image(window);
         if e.bytes == 0 {
             if let Some(Ok(img)) = &r {
                 e.bytes = size_of(img);
+                self.total += e.bytes;
+            }
+        }
+        // Scrolling a long page draws new images without navigating, so free what
+        // went off screen shortly after (once the scroll settles into a frame).
+        if self.total > BUDGET_BYTES && !self.trim_pending {
+            if let Some(images) = cx.try_global::<Images>().map(|i| i.0.clone()) {
+                self.trim_pending = true;
+                cx.spawn(async move |cx| {
+                    cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+                    let _ = cx.update(|cx| {
+                        let freed = images.update(cx, |c, cx| {
+                            c.trim_pending = false;
+                            c.trim_off_screen(cx)
+                        });
+                        if freed {
+                            crate::mem::trim_soon();
+                            crate::ui::app::refresh_all_pages(cx);
+                        }
+                    });
+                })
+                .detach();
             }
         }
         r
     }
 }
 
-impl LruImageCache {
-    fn total(&self) -> usize {
-        self.items.values().map(|e| e.bytes).sum()
+/// Computes keys to evict (least recently shown first) until `total <= budget * 3 / 4`.
+fn eviction_keys(
+    entries: &[(u64, u64, u64, std::time::Instant, usize)],
+    mut total: usize,
+    budget: usize,
+    cur_gen: u64,
+    newest: Option<std::time::Instant>,
+    include_off_screen: bool,
+) -> Vec<u64> {
+    if total <= budget {
+        return Vec::new();
     }
+    let mut old: Vec<(u64, u64, u64, usize)> = entries
+        .iter()
+        .filter(|&&(_, used_gen, _, used_at, _)| {
+            used_gen < cur_gen
+                || (include_off_screen && newest.is_some_and(|n| used_at + OFF_SCREEN_AFTER < n))
+        })
+        .map(|&(k, used_gen, used_tick, _, bytes)| (used_gen, used_tick, k, bytes))
+        .collect();
+    old.sort_unstable();
+    let target = budget * 3 / 4;
+    let mut out = Vec::new();
+    for (_, _, k, bytes) in old {
+        if total <= target {
+            break;
+        }
+        total = total.saturating_sub(bytes);
+        out.push(k);
+    }
+    out
+}
 
+impl LruImageCache {
     /// Frees images not drawn on the current page until the cache is within budget.
     fn trim(&mut self, cx: &mut App) -> bool {
-        let mut total = self.total();
-        if total <= BUDGET_BYTES {
+        self.trim_where(false, cx)
+    }
+
+    /// Like `trim`, and also frees images of the current page that were scrolled
+    /// off screen (not drawn in the newest frame).
+    fn trim_off_screen(&mut self, cx: &mut App) -> bool {
+        self.trim_where(true, cx)
+    }
+
+    fn trim_where(&mut self, include_off_screen: bool, cx: &mut App) -> bool {
+        if self.total <= BUDGET_BYTES {
             return false;
         }
-        let gen_ = self.gen_;
-        let mut old: Vec<(u64, u64, u64)> = self.items.iter().filter(|(_, e)| e.used_gen < gen_).map(|(k, e)| (e.used_gen, e.used_tick, *k)).collect();
-        old.sort_unstable();
+        let newest = include_off_screen.then(|| self.items.values().map(|e| e.used_at).max()).flatten();
+        let entries: Vec<(u64, u64, u64, std::time::Instant, usize)> = self
+            .items
+            .iter()
+            .map(|(&k, e)| (k, e.used_gen, e.used_tick, e.used_at, e.bytes))
+            .collect();
+        let keys = eviction_keys(&entries, self.total, BUDGET_BYTES, self.gen_, newest, include_off_screen);
         let mut freed = false;
-        for (_, _, k) in old {
-            if total <= BUDGET_BYTES * 3 / 4 {
-                break;
-            }
+        for k in keys {
             if let Some(e) = self.items.remove(&k) {
-                total = total.saturating_sub(e.bytes);
+                self.total = self.total.saturating_sub(e.bytes);
                 if let Some(Ok(img)) = e.item.get() {
                     cx.drop_image(img, None);
                 }
@@ -434,7 +555,10 @@ mod anim_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_H, MAX_W, max_size};
+    use super::{DecodeGate, MAX_H, MAX_W, OFF_SCREEN_AFTER, eviction_keys, max_size};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn thumbnails_are_kept_small_and_banners_sharp() {
@@ -443,5 +567,46 @@ mod tests {
         assert_eq!(max_size("https://yt3.googleusercontent.com/banner=w2560"), (MAX_W, MAX_H));
         let dearrow = crate::api::services::dearrow_thumbnail_url("aqz-KE-bpKQ", 12.5);
         assert_eq!(max_size(&dearrow), (480, 270), "DeArrow thumbnails are card thumbnails too");
+    }
+
+    #[test]
+    fn eviction_keys_trims_off_screen_items_down_to_three_quarters_budget() {
+        let now = Instant::now();
+        let old_time = now - OFF_SCREEN_AFTER - Duration::from_millis(200);
+        // 4 items of 30 each = 120 > budget 100 (target 75)
+        let entries = vec![
+            (1, 1, 1, old_time, 30), // scrolled off-screen, oldest
+            (2, 1, 2, old_time, 30), // scrolled off-screen, second oldest
+            (3, 1, 3, now, 30),      // visible in newest frame
+            (4, 1, 4, now, 30),      // visible in newest frame
+        ];
+        // Without off-screen flag, nothing in current gen=1 is evicted.
+        assert!(eviction_keys(&entries, 120, 100, 1, Some(now), false).is_empty());
+        // With off-screen flag, evicts keys 1 and 2 (120 -> 60 <= 75), keeping 3 and 4.
+        assert_eq!(eviction_keys(&entries, 120, 100, 1, Some(now), true), vec![1, 2]);
+        // Under budget: nothing evicted.
+        assert!(eviction_keys(&entries, 90, 100, 1, Some(now), true).is_empty());
+    }
+
+    #[test]
+    fn decode_gate_caps_concurrency() {
+        let gate = Arc::new(DecodeGate::new(3));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut hs = Vec::new();
+        for _ in 0..12 {
+            let (gate, active, peak) = (gate.clone(), active.clone(), peak.clone());
+            hs.push(std::thread::spawn(move || {
+                let _p = gate.acquire();
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(cur, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(15));
+                active.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+        for h in hs {
+            h.join().unwrap();
+        }
+        assert!(peak.load(Ordering::SeqCst) <= 3);
     }
 }

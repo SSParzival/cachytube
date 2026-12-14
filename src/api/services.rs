@@ -133,11 +133,7 @@ pub fn dearrow_branding(video_id: &str) -> Option<Branding> {
             })
             .and_then(|x| x.get("title").and_then(Value::as_str))
             .map(|t| t.replace('>', "").trim().to_string());
-        let thumbnail_time = e
-            .get("thumbnails")
-            .and_then(Value::as_array)
-            .and_then(|t| t.iter().find(|x| !x.get("original").and_then(Value::as_bool).unwrap_or(false)))
-            .and_then(|x| x.get("timestamp").and_then(Value::as_f64));
+        let thumbnail_time = dearrow_thumbnail_time(&e);
         Some(Branding { title, thumbnail_time })
     });
     {
@@ -150,6 +146,14 @@ pub fn dearrow_branding(video_id: &str) -> Option<Branding> {
         c.insert(video_id.to_string(), res.clone());
     }
     res
+}
+
+pub(crate) fn dearrow_thumbnail_time(v: &Value) -> Option<f64> {
+    let first = v.get("thumbnails").and_then(Value::as_array)?.first()?;
+    if first.get("original").and_then(Value::as_bool).unwrap_or(false) {
+        return None;
+    }
+    first.get("timestamp").and_then(Value::as_f64).filter(|t| t.is_finite() && *t >= 0.0)
 }
 
 pub fn dearrow_thumbnail_url(video_id: &str, time: f64) -> String {
@@ -576,5 +580,35 @@ pub fn compact_count(n: u64) -> String {
         0..=999 => n.to_string(),
         1_000..=999_999 => format!("{:.1}K", n as f64 / 1e3).replace(".0K", "K"),
         _ => format!("{:.1}M", n as f64 / 1e6).replace(".0M", "M"),
+    }
+}
+
+#[cfg(test)]
+mod dearrow_tests {
+    use super::dearrow_thumbnail_time;
+    use serde_json::json;
+
+    #[test]
+    fn picks_first_non_original_timestamp() {
+        let v = json!({ "thumbnails": [{ "original": false, "timestamp": 42.5 }] });
+        assert_eq!(dearrow_thumbnail_time(&v), Some(42.5));
+    }
+
+    #[test]
+    fn respects_top_voted_original_thumbnail() {
+        let v = json!({ "thumbnails": [{ "original": true }, { "original": false, "timestamp": 12.0 }] });
+        assert_eq!(dearrow_thumbnail_time(&v), None);
+    }
+
+    #[test]
+    fn missing_or_empty_thumbnails_returns_none() {
+        assert_eq!(dearrow_thumbnail_time(&json!({})), None);
+        assert_eq!(dearrow_thumbnail_time(&json!({ "thumbnails": [] })), None);
+    }
+
+    #[test]
+    fn rejects_negative_timestamp() {
+        let v = json!({ "thumbnails": [{ "original": false, "timestamp": -5.0 }] });
+        assert_eq!(dearrow_thumbnail_time(&v), None);
     }
 }

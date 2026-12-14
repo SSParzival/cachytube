@@ -47,6 +47,26 @@ pub const FORMATS: &[(&str, &str)] = &[
     ("audio", "Audio only"),
 ];
 
+/// Download state for a video: `Some(true)` if downloaded (file exists), `Some(false)` if queued/running.
+pub fn video_state(id: &str, cx: &App) -> Option<bool> {
+    let jobs = cx.try_global::<Downloads>()?.jobs.lock();
+    video_state_in(&jobs, id)
+}
+
+fn video_state_in(jobs: &[Job], id: &str) -> Option<bool> {
+    for j in jobs.iter().rev() {
+        if j.video.id != id {
+            continue;
+        }
+        match &j.status {
+            JobStatus::Done(path) if !path.is_empty() && std::path::Path::new(path).exists() => return Some(true),
+            JobStatus::Queued | JobStatus::Running => return Some(false),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Starts several downloads, asking for the folder at most once.
 pub fn start_many(videos: Vec<VideoItem>, cx: &mut App) {
     if videos.is_empty() {
@@ -323,9 +343,9 @@ fn ytdlp_run(bin: &str, dir: &std::path::Path, url: &str, fmt: &str, s: &store::
         if let Some(ff) = ffmpeg_path().filter(|f| f != "ffmpeg") {
             cmd.arg("--ffmpeg-location").arg(ff);
         }
-        if s.ipv4_only {
-            // YouTube's bot check is triggered far more often on IPv6
-            cmd.arg("--force-ipv4");
+        if let Some(flag) = crate::api::http::ytdlp_family_arg() {
+            // "Use IPv4 only", or the other family after a bot check passed by switching
+            cmd.arg(flag);
         }
         // --print makes yt-dlp quiet, so progress is asked for explicitly in a fixed format.
         // Fragments and chunks download in parallel, which is much faster than one stream.
@@ -988,5 +1008,40 @@ mod kids_download_tests {
         assert!(path.contains("e_04ZrNroTo"));
         assert!(std::fs::metadata(&path).unwrap().len() > 1_000_000);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod video_state_tests {
+    use super::*;
+
+    fn job(id: u64, vid: &str, status: JobStatus) -> Job {
+        Job {
+            id,
+            video: VideoItem { id: vid.into(), ..Default::default() },
+            format: "1080".into(),
+            status,
+            progress: 0.0,
+            detail: String::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn reports_running_done_and_missing_files() {
+        let tmp = std::env::temp_dir().join("ct-dl-state-test.mp4");
+        std::fs::write(&tmp, b"ok").unwrap();
+        let jobs = vec![
+            job(1, "v1", JobStatus::Done(tmp.to_string_lossy().into_owned())),
+            job(2, "v2", JobStatus::Running),
+            job(3, "v3", JobStatus::Done("/nonexistent/ct-missing-file.mp4".into())),
+            job(4, "v4", JobStatus::Cancelled),
+        ];
+        assert_eq!(video_state_in(&jobs, "v1"), Some(true));
+        assert_eq!(video_state_in(&jobs, "v2"), Some(false));
+        assert_eq!(video_state_in(&jobs, "v3"), None);
+        assert_eq!(video_state_in(&jobs, "v4"), None);
+        assert_eq!(video_state_in(&jobs, "v9"), None);
+        let _ = std::fs::remove_file(&tmp);
     }
 }

@@ -626,10 +626,16 @@ pub fn send_live_chat(channel_id: &str, video_id: &str, message: &str) -> Result
     let b64 = base64::engine::general_purpose::STANDARD;
     let params = b64.encode(crate::api::http::urlencode(&b64.encode(&buf)));
     let client_id = format!("st{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
-    let r = tv_call(
-        "live_chat/send_message",
-        json!({ "params": params, "clientMessageId": client_id, "richMessage": { "textSegments": [{ "text": message }] } }),
-    )?;
+    let body = json!({ "params": params, "clientMessageId": client_id, "richMessage": { "textSegments": [{ "text": message }] } });
+    let r = if crate::api::web::connected() {
+        match crate::api::web::web_call("live_chat/send_message", body.clone()) {
+            Ok(v) => v,
+            Err(_) if signed_in() => tv_call("live_chat/send_message", body)?,
+            Err(e) => return Err(e),
+        }
+    } else {
+        tv_call("live_chat/send_message", body)?
+    };
     if let Some(err) = crate::api::json::find(&r, "liveChatRestrictedParticipationRenderer").or_else(|| crate::api::json::find(&r, "errorMessage")) {
         let t = crate::api::json::text(err.get("message").unwrap_or(err));
         anyhow::bail!(if t.is_empty() { "YouTube did not accept the message".to_string() } else { t });

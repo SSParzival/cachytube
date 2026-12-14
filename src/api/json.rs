@@ -104,6 +104,17 @@ pub fn is_ad(v: &Value) -> bool {
     }
 }
 
+/// Keeps a name or title on one line. YouTube sometimes sends line breaks in
+/// them (often trailing ones, e.g. a channel named "Wallen Vibes \n\n"), which
+/// showed as blank lines under the name.
+pub fn one_line(text: &mut String) {
+    const BREAKS: [char; 4] = ['\n', '\r', '\u{2028}', '\u{2029}'];
+    if !text.contains(BREAKS) && text.trim().len() == text.len() {
+        return;
+    }
+    *text = text.split(BREAKS).map(str::trim).filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ");
+}
+
 /// Largest thumbnail url in a {thumbnails:[...]} or {sources:[...]} object.
 pub fn best_thumb(v: &Value) -> Option<String> {
     let arr = v
@@ -364,5 +375,18 @@ mod count_tests {
         assert_eq!(parse_count("27,124"), Some(27_124));
         assert_eq!(parse_count("403"), Some(403));
         assert_eq!(parse_count("Like"), None);
+    }
+
+    #[test]
+    fn names_lose_line_breaks() {
+        let mut name = String::from("Wallen Vibes \n\n");
+        super::one_line(&mut name);
+        assert_eq!(name, "Wallen Vibes");
+        let mut title = String::from("Part one\r\nPart two");
+        super::one_line(&mut title);
+        assert_eq!(title, "Part one Part two");
+        let mut plain = String::from("Already fine");
+        super::one_line(&mut plain);
+        assert_eq!(plain, "Already fine");
     }
 }

@@ -36,6 +36,19 @@ fn pending() -> &'static Mutex<HashSet<String>> {
     P.get_or_init(Default::default)
 }
 
+static DEARROW_REFRESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn schedule_dearrow_refresh(cx: &mut AsyncApp) {
+    if !DEARROW_REFRESH.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(120)).await;
+            DEARROW_REFRESH.store(false, std::sync::atomic::Ordering::SeqCst);
+            let _ = cx.update(|cx| crate::ui::app::refresh_all_pages(cx));
+        })
+        .detach();
+    }
+}
+
 /// Event-driven coalescer for original-title arrivals: sleeps idle until a background
 /// worker resolves at least one title, then debounces 120ms and refreshes pages once
 /// (0 wakeups/sec when idle).
@@ -105,7 +118,7 @@ pub fn branded(v: &VideoItem, cx: &mut App) -> (String, String) {
                     blocking(move || crate::api::services::dearrow_branding(&id2)).await;
                     // cached now; dropping the mark lets it be looked up again if the cache is trimmed
                     pending().lock().remove(&id);
-                    let _ = cx.update(|cx| crate::ui::app::refresh_all_pages(cx));
+                    schedule_dearrow_refresh(cx);
                 })
                 .detach();
             }
@@ -164,6 +177,11 @@ fn badge(v: &VideoItem, cx: &App) -> Option<AnyElement> {
 pub fn thumbnail(v: &VideoItem, url: String, w: Pixels, h: Pixels, radius: Pixels, cx: &App) -> Div {
     let p = pal(cx);
     let progress = watched_progress(&v.id, cx);
+    let fb = (url != v.thumbnail && !v.thumbnail.is_empty()).then(|| v.thumbnail.clone());
+    let mut thumb = img(SharedString::from(url)).size_full().object_fit(ObjectFit::Cover);
+    if let Some(fb) = fb {
+        thumb = thumb.with_fallback(move || img(SharedString::from(fb.clone())).size_full().object_fit(ObjectFit::Cover).into_any_element());
+    }
     div()
         .relative()
         .w(w)
@@ -172,7 +190,7 @@ pub fn thumbnail(v: &VideoItem, url: String, w: Pixels, h: Pixels, radius: Pixel
         .rounded(radius * (store::settings_snapshot().thumb_radius / 12.0))
         .overflow_hidden()
         .bg(p.surface)
-        .child(img(SharedString::from(url)).size_full().object_fit(ObjectFit::Cover))
+        .child(thumb)
         .children(badge(v, cx))
         .when_some(progress.filter(|p| *p > 0.01), |d, pr| {
             d.child(

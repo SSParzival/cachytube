@@ -227,6 +227,11 @@ pub struct StreamInfo {
     pub muxed: Vec<StreamFormat>,
     pub captions: Vec<CaptionTrack>,
     pub storyboard: Option<Storyboard>,
+    /// YouTube's static loudness offset in dB: positive when the track is louder
+    /// than the playback reference and should be turned down.
+    pub loudness_db: Option<f64>,
+    /// Whether YouTube's player microformat places this video in the Music category.
+    pub is_music: Option<bool>,
     pub source: &'static str,
     /// Play `hls_url` (through the proxy); `video` then only lists the HLS
     /// variants so the quality menu has something to offer.

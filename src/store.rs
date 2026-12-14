@@ -114,6 +114,12 @@ pub struct Settings {
     pub annotations: bool,
     /// keep page scrollbars on screen instead of showing them on hover
     pub always_scrollbars: bool,
+    /// level loud and quiet videos to a steady volume with EBU R128 loudness normalization
+    pub normalize_volume: bool,
+    /// allow mouse wheel on the video surface to change volume instead of scrolling
+    pub video_wheel_volume: bool,
+    /// hide recommendations on the Home page (subscriptions and channel pages still work)
+    pub hide_home_feed: bool,
 }
 
 impl Default for Settings {
@@ -205,6 +211,9 @@ impl Default for Settings {
             exit_fullscreen_at_end: true,
             controls_shade: "default".into(),
             double_click_fullscreen: true,
+            normalize_volume: false,
+            video_wheel_volume: false,
+            hide_home_feed: false,
         }
     }
 }
@@ -306,10 +315,6 @@ pub fn update_settings(f: impl FnOnce(&mut Settings)) {
     let _ = write_settings_file(&s);
     let _ = save_setting_json("settings", &s);
     *settings_lock().write() = Arc::new(s);
-}
-
-pub fn ip_family() -> ureq::config::IpFamily {
-    if settings_snapshot().ipv4_only { ureq::config::IpFamily::Ipv4Only } else { ureq::config::IpFamily::Any }
 }
 
 /// Whether mpv can use this proxy itself (it only speaks HTTP proxies).
@@ -731,10 +736,12 @@ pub fn history_list(query: &str, limit: usize) -> Vec<HistoryEntry> {
     })
     .unwrap()
     .filter_map(Result::ok)
-    .filter_map(|(j, t, p, d)| {
-        let v: VideoItem = serde_json::from_str(&j).ok()?;
-        Some(HistoryEntry { video: v, watched_at: t, progress: p, duration: d })
-    })
+        .filter_map(|(j, t, p, d)| {
+            let mut v: VideoItem = serde_json::from_str(&j).ok()?;
+            crate::api::json::one_line(&mut v.title);
+            crate::api::json::one_line(&mut v.channel_name);
+            Some(HistoryEntry { video: v, watched_at: t, progress: p, duration: d })
+        })
     .filter(|h| q.is_empty() || h.video.title.to_lowercase().contains(&q) || h.video.channel_name.to_lowercase().contains(&q))
     .take(limit)
     .collect()
@@ -1236,6 +1243,15 @@ mod settings_tests {
         let got = super::history_progress_for(vid);
         assert_eq!(got, Some((125.5, 600.0)));
         assert_eq!(super::history_progress_for("nonexistent_video_id"), None);
+    }
+
+    #[test]
+    fn old_settings_json_defaults_new_opt_in_flags_to_false() {
+        let s: Settings = serde_json::from_str(r#"{"theme":"dark"}"#).expect("serde default");
+        assert!(!s.normalize_volume);
+        assert!(!s.video_wheel_volume);
+        assert!(!s.hide_home_feed);
+        assert!(!s.always_scrollbars);
     }
 }
 

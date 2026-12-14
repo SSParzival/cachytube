@@ -530,6 +530,12 @@ impl SettingsPage {
         card(cx)
             .child(row("Remember last quality", "Use the quality you picked last as the default", switch("rq", s.remember_quality, |s, v| s.remember_quality = v, cx), cx))
             .child(row("Double-click for fullscreen", "", switch("dcf", s.double_click_fullscreen, |s, v| s.double_click_fullscreen = v, cx), cx))
+            .child(row(
+                "Scroll wheel on video changes volume",
+                "Use the mouse wheel over the video instead of scrolling the page",
+                switch("vwv", s.video_wheel_volume, |s, v| s.video_wheel_volume = v, cx),
+                cx,
+            ))
             .child(row("Exit fullscreen when a video ends", "", switch("efe", s.exit_fullscreen_at_end, |s, v| s.exit_fullscreen_at_end = v, cx), cx))
             .child(row(
                 "Controls shade",
@@ -551,15 +557,22 @@ impl SettingsPage {
         card(cx)
             .child(row("YouTube account", &account_desc, account_ctl, cx))
             .child({
-                let (desc, ctl) = match crate::api::web::account_name().filter(|_| crate::api::web::connected()) {
-                    Some(name) => (
-                        format!("Connected as {name}. Videos you watch here show in your YouTube history and resume where you stopped on your other devices"),
-                        pill("web-out", Some("unlink"), "Disconnect", cx).on_click(|_, _, cx| crate::ui::app::disconnect_web(cx)),
-                    ),
-                    None => (
-                        "Sign in through your browser so videos you watch here show in your YouTube history and resume on your phone".to_string(),
-                        pill("web-in", Some("history"), "Connect", cx).on_click(|_, _, cx| crate::ui::app::open_web_sign_in(cx)),
-                    ),
+                let (desc, ctl) = if crate::api::web::expired() {
+                    (
+                        "Session expired — connect again to keep syncing watch history".to_string(),
+                        pill("web-in", Some("history"), "Reconnect", cx).on_click(|_, _, cx| crate::ui::app::open_web_sign_in(cx)),
+                    )
+                } else {
+                    match crate::api::web::account_name().filter(|_| crate::api::web::connected()) {
+                        Some(name) => (
+                            format!("Connected as {name}. Videos you watch here show in your YouTube history and resume where you stopped on your other devices"),
+                            pill("web-out", Some("unlink"), "Disconnect", cx).on_click(|_, _, cx| crate::ui::app::disconnect_web(cx)),
+                        ),
+                        None => (
+                            "Sign in through your browser so videos you watch here show in your YouTube history and resume on your phone".to_string(),
+                            pill("web-in", Some("history"), "Connect", cx).on_click(|_, _, cx| crate::ui::app::open_web_sign_in(cx)),
+                        ),
+                    }
                 };
                 row("YouTube watch history", &desc, ctl, cx)
             })
@@ -585,7 +598,7 @@ impl SettingsPage {
             .child(row(
                 "Default quality",
                 "Maximum resolution to start videos at",
-                self.choice("q", &[(2160u32, "4K"), (1440, "1440p"), (1080, "1080p"), (720, "720p"), (480, "480p"), (360, "360p")], s.default_quality, |s, v| s.default_quality = v, cx),
+                self.choice("q", &[(4320u32, "8K"), (2160, "4K"), (1440, "1440p"), (1080, "1080p"), (720, "720p"), (480, "480p"), (360, "360p")], s.default_quality, |s, v| s.default_quality = v, cx),
                 cx,
             ))
             .child(row("Preferred codec", "", self.choice("codec", &[("vp9".to_string(), "VP9"), ("av1".to_string(), "AV1"), ("h264".to_string(), "H.264")], s.codec_pref.clone(), |s, v| s.codec_pref = v, cx), cx))
@@ -594,6 +607,7 @@ impl SettingsPage {
             .child(row("Resume where you left off", "", switch("resume", s.resume_playback, |s, v| s.resume_playback = v, cx), cx))
             .child(row("Loop videos by default", "", switch("loop", s.loop_video, |s, v| s.loop_video = v, cx), cx))
             .child(row("Audio only mode", "", switch("ao", s.audio_only, |s, v| s.audio_only = v, cx), cx))
+            .child(row("Normalize volume", "Level loud and quiet videos to a steady loudness (EBU R128)", switch("nv", s.normalize_volume, |s, v| s.normalize_volume = v, cx), cx))
             .child(row("Hardware decoding", "Takes effect after restart", switch("hw", s.hwdec, |s, v| s.hwdec = v, cx), cx))
             .child(row("Captions on by default", "", switch("cc", s.captions_enabled, |s, v| s.captions_enabled = v, cx), cx))
             .child(row("Caption language", "Preferred subtitle track", self.dropdown("dd-cap", crate::locale::LANGUAGES, s.captions_lang.clone(), |s, v| s.captions_lang = v, cx), cx))
@@ -865,6 +879,7 @@ impl SettingsPage {
             .child(
                 card(cx)
                     .child(row("Hide live chat", "", switch("hchat", s.hide_chat, |s, v| s.hide_chat = v, cx), cx))
+                    .child(row("Hide home feed", "Keep the Home page blank while subscriptions and channels still work", switch("hhf", s.hide_home_feed, |s, v| s.hide_home_feed = v, cx), cx))
                     .child(row("Hide live streams", "", switch("hl", s.hide_live, |s, v| s.hide_live = v, cx), cx))
                     .child(row("Hide upcoming / premieres", "", switch("hu", s.hide_upcoming, |s, v| s.hide_upcoming = v, cx), cx))
                     .child(row("Hide comments", "", switch("hc", s.hide_comments, |s, v| s.hide_comments = v, cx), cx))
@@ -1064,7 +1079,7 @@ impl SettingsPage {
             .child(row("yt-dlp", self.ytdlp_version.as_deref().unwrap_or("not installed"), div(), cx))
             .child({
                 use crate::updater::Status;
-                let status = cx.default_global::<crate::updater::Updates>().status.clone();
+                let status = cx.try_global::<crate::updater::Updates>().map(|u| u.status.clone()).unwrap_or(Status::Idle);
                 let text = match &status {
                     Status::Idle => "Pre-releases included".to_string(),
                     Status::Checking => "Checking…".to_string(),

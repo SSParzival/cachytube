@@ -47,11 +47,42 @@ pub struct State {
 }
 
 impl State {
+    fn has_track(&self) -> bool {
+        !self.video_id.is_empty()
+    }
+
+    fn can_seek(&self) -> bool {
+        self.length > 0.0
+    }
+
+    fn effective_rate(&self) -> f64 {
+        if self.rate > 0.0 { self.rate } else { 1.0 }
+    }
+
     fn status(&self) -> &'static str {
-        match (self.video_id.is_empty(), self.playing) {
-            (true, _) => "Stopped",
-            (false, true) => "Playing",
-            (false, false) => "Paused",
+        match (self.has_track(), self.playing) {
+            (false, _) => "Stopped",
+            (true, true) => "Playing",
+            (true, false) => "Paused",
+        }
+    }
+
+    fn diff(&self, next: &State) -> Changed {
+        let can_seek = self.can_seek() != next.can_seek();
+        Changed {
+            playback_status: self.status() != next.status(),
+            metadata: self.video_id != next.video_id
+                || self.title != next.title
+                || self.artist != next.artist
+                || self.art_url != next.art_url
+                || (self.length - next.length).abs() > 0.5
+                || can_seek,
+            rate: self.effective_rate() != next.effective_rate(),
+            volume: (self.volume - next.volume).abs() > 0.005,
+            can_go_next: self.can_next != next.can_next,
+            can_track: self.has_track() != next.has_track(),
+            can_seek,
+            inhibit: inhibit_wanted(self) != inhibit_wanted(next),
         }
     }
 
@@ -59,6 +90,31 @@ impl State {
     fn position_now(&self, reported_at: Instant) -> f64 {
         let run = if self.playing { reported_at.elapsed().as_secs_f64() * self.rate } else { 0.0 };
         (self.position + run).min(self.length.max(self.position))
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Changed {
+    playback_status: bool,
+    metadata: bool,
+    rate: bool,
+    volume: bool,
+    can_go_next: bool,
+    can_track: bool,
+    can_seek: bool,
+    inhibit: bool,
+}
+
+impl Changed {
+    fn any(&self) -> bool {
+        self.playback_status
+            || self.metadata
+            || self.rate
+            || self.volume
+            || self.can_go_next
+            || self.can_track
+            || self.can_seek
+            || self.inhibit
     }
 }
 
@@ -109,24 +165,52 @@ fn serve(changes: mpsc::Receiver<Change>) -> zbus::Result<()> {
     };
     let player = conn.object_server().interface::<_, Player>(PATH)?;
     let mut inhibit = Inhibitor::default();
+    let mut announced = State::default();
     for change in changes {
-        if matches!(change, Change::Properties) {
-            inhibit.apply(&conn, read(|s, _| inhibit_wanted(s)));
-        }
         let emitter = player.signal_emitter();
         let iface = player.get();
-        futures::executor::block_on(async {
-            match change {
-                Change::Seeked(us) => Player::seeked(emitter, us).await,
-                Change::Properties => {
-                    iface.playback_status_changed(emitter).await?;
-                    iface.metadata_changed(emitter).await?;
-                    iface.rate_changed(emitter).await?;
-                    iface.volume_changed(emitter).await?;
-                    iface.can_go_next_changed(emitter).await
-                }
+        match change {
+            Change::Seeked(us) => {
+                futures::executor::block_on(Player::seeked(emitter, us))?;
             }
-        })?;
+            Change::Properties => {
+                let curr = read(|s, _| s.clone());
+                let diff = announced.diff(&curr);
+                if diff.inhibit {
+                    inhibit.apply(&conn, inhibit_wanted(&curr));
+                }
+                futures::executor::block_on(emit_changed(&iface, emitter, &diff))?;
+                announced = curr;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn emit_changed(iface: &Player, emitter: &SignalEmitter<'_>, d: &Changed) -> zbus::Result<()> {
+    // Emit capabilities and metadata before PlaybackStatus so observers react with up-to-date state.
+    if d.can_track {
+        iface.can_play_changed(emitter).await?;
+        iface.can_pause_changed(emitter).await?;
+        iface.can_go_previous_changed(emitter).await?;
+    }
+    if d.can_seek {
+        iface.can_seek_changed(emitter).await?;
+    }
+    if d.can_go_next {
+        iface.can_go_next_changed(emitter).await?;
+    }
+    if d.metadata {
+        iface.metadata_changed(emitter).await?;
+    }
+    if d.rate {
+        iface.rate_changed(emitter).await?;
+    }
+    if d.volume {
+        iface.volume_changed(emitter).await?;
+    }
+    if d.playback_status {
+        iface.playback_status_changed(emitter).await?;
     }
     Ok(())
 }
@@ -139,14 +223,7 @@ pub fn publish(next: State) {
     let expected = prev.position_now(shared.at);
     shared.at = Instant::now();
     let s = &shared.state;
-    let properties = (prev.video_id != s.video_id || prev.title != s.title || prev.artist != s.artist || prev.art_url != s.art_url)
-        || (prev.length - s.length).abs() > 0.5
-        || prev.playing != s.playing
-        || prev.rate != s.rate
-        || (prev.volume - s.volume).abs() > 0.005
-        || prev.can_next != s.can_next
-        || prev.video != s.video;
-    if properties {
+    if prev.diff(s).any() {
         let _ = shared.changes.send(Change::Properties);
     }
     // a jump the desktop couldn't have predicted from the rate: a seek
@@ -344,7 +421,7 @@ impl Player {
 
     #[zbus(property)]
     fn rate(&self) -> f64 {
-        read(|s, _| if s.rate > 0.0 { s.rate } else { 1.0 })
+        read(|s, _| s.effective_rate())
     }
 
     /// the spec asks a rate of 0 to act as Pause
@@ -390,22 +467,22 @@ impl Player {
 
     #[zbus(property)]
     fn can_go_previous(&self) -> bool {
-        read(|s, _| !s.video_id.is_empty())
+        read(|s, _| s.has_track())
     }
 
     #[zbus(property)]
     fn can_play(&self) -> bool {
-        read(|s, _| !s.video_id.is_empty())
+        read(|s, _| s.has_track())
     }
 
     #[zbus(property)]
     fn can_pause(&self) -> bool {
-        read(|s, _| !s.video_id.is_empty())
+        read(|s, _| s.has_track())
     }
 
     #[zbus(property)]
     fn can_seek(&self) -> bool {
-        read(|s, _| s.length > 0.0)
+        read(|s, _| s.can_seek())
     }
 
     #[zbus(property(emits_changed_signal = "const"))]
@@ -460,5 +537,71 @@ mod tests {
         assert!((s.position_now(at) - 13.0).abs() < 0.1);
         s.playing = false;
         assert_eq!(s.position_now(at), 10.0);
+    }
+
+    #[test]
+    fn diff_tracks_capability_and_property_changes() {
+        use super::Changed;
+
+        let stopped = State::default();
+        let playing = State {
+            video_id: "dQw4w9WgXcQ".into(),
+            title: "T".into(),
+            artist: "A".into(),
+            length: 212.0,
+            playing: true,
+            rate: 1.0,
+            video: true,
+            ..State::default()
+        };
+        assert_eq!(
+            stopped.diff(&playing),
+            Changed {
+                playback_status: true,
+                metadata: true,
+                can_track: true,
+                can_seek: true,
+                inhibit: true,
+                ..Changed::default()
+            }
+        );
+
+        let paused = State { playing: false, ..playing.clone() };
+        let only_status_and_inhibit = Changed { playback_status: true, inhibit: true, ..Changed::default() };
+        assert_eq!(playing.diff(&paused), only_status_and_inhibit);
+        assert_eq!(paused.diff(&playing), only_status_and_inhibit);
+
+        assert_eq!(
+            playing.diff(&stopped),
+            Changed {
+                playback_status: true,
+                metadata: true,
+                can_track: true,
+                can_seek: true,
+                inhibit: true,
+                ..Changed::default()
+            }
+        );
+
+        let no_len = State { length: 0.0, ..playing.clone() };
+        let short_len = State { length: 0.3, ..no_len.clone() };
+        assert_eq!(
+            no_len.diff(&short_len),
+            Changed { metadata: true, can_seek: true, ..Changed::default() }
+        );
+
+        let faster = State { rate: 1.75, ..playing.clone() };
+        assert_eq!(playing.diff(&faster), Changed { rate: true, ..Changed::default() });
+
+        let tiny_vol = State { volume: 0.004, ..playing.clone() };
+        assert!(!playing.diff(&tiny_vol).any());
+        let real_vol = State { volume: 0.01, ..playing.clone() };
+        assert_eq!(playing.diff(&real_vol), Changed { volume: true, ..Changed::default() });
+
+        let with_next = State { can_next: true, ..playing.clone() };
+        assert_eq!(playing.diff(&with_next), Changed { can_go_next: true, ..Changed::default() });
+
+        let audio_only = State { video: false, ..playing.clone() };
+        assert_eq!(playing.diff(&audio_only), Changed { inhibit: true, ..Changed::default() });
     }
 }

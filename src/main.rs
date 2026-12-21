@@ -51,6 +51,8 @@ fn main() {
             ui::apply_theme(None, cx);
             player::controller::init(cx);
             perf::mark("player init");
+            // start before opening the window so initial publishes are never dropped
+            let mut media = mpris::start();
             let opts = WindowOptions {
                 // always opens maximized; the size it restores to is 80% of the screen
                 window_bounds: Some(WindowBounds::Maximized({
@@ -97,7 +99,6 @@ fn main() {
                 .detach();
             }
             // desktop media controls: panel, window preview, media and headphone keys
-            let mut media = mpris::start();
             cx.spawn(async move |cx| {
                 use futures::StreamExt;
                 while let Some(cmd) = media.next().await {

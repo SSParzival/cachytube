@@ -84,9 +84,10 @@ impl WatchPage {
         let (reuse, inherited) = {
             let a = active.read(cx);
             let playing = a.video.as_ref().map(|v| v.id.as_str());
-            // a shown page reuses the active player for its own video or while it is empty;
+            // a shown page reuses the active player for its own video, or while it is
+            // empty and not already owned by another parked Watch tab (e.g. after #mini-close);
             // a background tab always preloads on its own player, never touching the playing one
-            let reuse = !background && (playing.is_none() || playing == Some(id.as_str()));
+            let reuse = !background && (playing == Some(id.as_str()) || (playing.is_none() && !a.has_live_owner()));
             // a video picked from the active player's queue keeps that queue
             let inherited = if reuse { None } else { a.queue.iter().position(|v| v.id == id).map(|pos| (a.queue.clone(), pos)) };
             (reuse, inherited)
@@ -119,7 +120,9 @@ impl WatchPage {
             local_playlist = Some((lp, name, store::playlist_items(lp)));
         }
         let playing = pl.read(cx).video.as_ref().map(|v| v.id.clone());
+        let self_weak = cx.entity().downgrade();
         pl.update(cx, |p, cx| {
+            p.set_owner(self_weak);
             if let Some((q, pos)) = queue {
                 p.queue = q;
                 p.queue_pos = Some(pos);
@@ -199,10 +202,12 @@ impl WatchPage {
     }
 
     /// Releases this page's libmpv engine and GPU frames when its tab/history entry is
-    /// discarded, unless its player is still driving active/mini-player playback.
+    /// discarded, unless its player is still driving active/mini-player playback or owned
+    /// by another live WatchPage.
     pub fn shutdown_if_inactive(&mut self, active_player_id: EntityId, cx: &mut Context<Self>) {
         self.deactivate();
-        if self.player.entity_id() != active_player_id {
+        let my_id = cx.entity_id();
+        if self.player.entity_id() != active_player_id && !self.player.read(cx).is_owned_by_other(my_id) {
             self.player.update(cx, |p, cx| p.shutdown(cx));
         }
     }
@@ -214,13 +219,18 @@ impl WatchPage {
     pub fn activate(&mut self, snap: Option<crate::player::controller::PlaybackSnapshot>, cx: &mut Context<Self>) {
         self.active = true;
         let pl = self.player.clone();
+        let self_weak = cx.entity().downgrade();
         crate::player::controller::set_active_player(pl.clone(), cx);
         let playing = pl.read(cx).video.as_ref().map(|v| v.id.clone());
         let meta = self.info.ready();
         if playing.as_deref() == Some(self.id.as_str()) {
-            pl.update(cx, |p, cx| p.unpark(cx));
+            pl.update(cx, |p, cx| {
+                p.set_owner(self_weak);
+                p.unpark(cx);
+            });
         } else {
             pl.update(cx, |p, cx| {
+                p.set_owner(self_weak);
                 if let Some(snap) = snap.filter(|s| s.video.id == self.id) {
                     p.restore_snapshot(snap, cx);
                 } else {

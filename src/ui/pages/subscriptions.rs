@@ -18,6 +18,8 @@ pub struct FeedPage {
     /// next page of the account feed, fetched when the list is scrolled to its end
     cont: Option<String>,
     loading_more: bool,
+    /// cancellable delayed startup preload (superseded by refresh or profile switch)
+    preload_task: Option<Task<()>>,
 }
 
 /// How often an open Subscriptions page fetches the feed again.
@@ -35,6 +37,7 @@ impl FeedPage {
             shown: 60,
             cont: None,
             loading_more: false,
+            preload_task: None,
         };
         s.load_cached();
         s.preload_top(600, cx);
@@ -70,20 +73,24 @@ impl FeedPage {
 
     /// Preloads streams and opening segments of the top unwatched videos in this
     /// subscription feed so clicking them starts instantaneously.
-    fn preload_top(&self, delay_ms: u64, cx: &mut Context<Self>) {
-        let s = store::settings_snapshot();
-        let ids = crate::feed::select_preload_candidates(&self.videos, &s, |id| is_fully_watched(id, cx), 6);
-        if ids.is_empty() {
+    fn preload_top(&mut self, delay_ms: u64, cx: &mut Context<Self>) {
+        // Cancel any earlier delayed preload so stale cached IDs never overwrite a
+        // fresh feed refresh or profile switch.
+        self.preload_task = None;
+        if delay_ms > 0 {
+            self.preload_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(std::time::Duration::from_millis(delay_ms)).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.preload_task = None;
+                    this.preload_top(0, cx);
+                });
+            }));
             return;
         }
-        if delay_ms == 0 {
+        let s = store::settings_snapshot();
+        let ids = crate::feed::select_preload_candidates(&self.videos, &s, |id| is_fully_watched(id, cx), 6);
+        if !ids.is_empty() {
             crate::api::streams::preload_subscriptions(ids);
-        } else {
-            cx.spawn(async move |_, cx| {
-                cx.background_executor().timer(std::time::Duration::from_millis(delay_ms)).await;
-                crate::api::streams::preload_subscriptions(ids);
-            })
-            .detach();
         }
     }
 

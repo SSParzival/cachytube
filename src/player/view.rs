@@ -1020,6 +1020,9 @@ impl PlayerView {
                                 .child(icon("x").size_5().text_color(white()))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
+                                    this.hovering = false;
+                                    this.hover_frac = None;
+                                    this.drag_seek = None;
                                     this.player.update(cx, |p, cx| p.stop(cx));
                                 })),
                         ),

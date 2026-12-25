@@ -88,6 +88,13 @@ pub struct Player {
     background_mode: bool,
     /// Parked while playing (or preloaded in a background tab): resume once shown again
     resume_on_activate: bool,
+    /// Set by `shutdown` so late background `Mpv::new` prewarms never attach a zombie engine.
+    shut_down: bool,
+    /// Yields background subscription preloading while this foreground player is loading/buffering.
+    active_load: Option<streams::ActiveLoadGuard>,
+    /// The `WatchPage` that currently owns this player (prevents `#mini-close` from letting
+    /// another tab steal a parked Watch tab's player entity).
+    owner: Option<WeakEntity<crate::ui::pages::watch::WatchPage>>,
 }
 
 impl Drop for Player {
@@ -114,6 +121,15 @@ impl Global for PlayerPool {}
 struct StandbyPlayer(Option<Entity<Player>>);
 impl Global for StandbyPlayer {}
 
+/// Prevents deferred prewarms from spawning new libmpv engines after shutdown starts.
+static SHUTTING_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) fn gpui_test_lock() -> parking_lot::MutexGuard<'static, ()> {
+    static L: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    L.lock()
+}
+
 #[derive(Default)]
 struct PendingQueue(Option<(Vec<VideoItem>, usize)>);
 impl Global for PendingQueue {}
@@ -136,6 +152,7 @@ pub fn player(cx: &App) -> Entity<Player> {
 }
 
 pub fn init(cx: &mut App) {
+    SHUTTING_DOWN.store(false, std::sync::atomic::Ordering::SeqCst);
     let p = cx.new(Player::new);
     cx.set_global(PlayerHandle(p.clone()));
     cx.set_global(PlayerPool(vec![p.downgrade()]));
@@ -221,6 +238,7 @@ fn engines_to_release(live: &[bool], active: Option<usize>, max: usize) -> Vec<u
 
 /// Saves progress for every live video tab and tears down all libmpv engines off the UI thread.
 pub fn save_and_shutdown_all(cx: &mut App) {
+    SHUTTING_DOWN.store(true, std::sync::atomic::Ordering::SeqCst);
     let mut players: Vec<Entity<Player>> = cx
         .try_global::<PlayerPool>()
         .map(|pool| pool.0.iter().filter_map(|w| w.upgrade()).collect())
@@ -255,6 +273,10 @@ pub struct PlaybackSnapshot {
 }
 
 fn prewarm_entity(pl: Entity<Player>, cx: &mut App) {
+    if SHUTTING_DOWN.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let weak = pl.downgrade();
     let s = store::settings_snapshot();
     let opts_owned = mpv_options(&s);
     cx.spawn(async move |cx| {
@@ -267,14 +289,26 @@ fn prewarm_entity(pl: Entity<Player>, cx: &mut App) {
         })
         .await;
         if let Ok(m) = res {
-            let unused = pl.update(cx, |p, cx| {
-                if p.mpv.is_none() {
-                    p.attach_mpv(m, rx, cx);
-                    None
-                } else {
-                    Some(m)
-                }
-            });
+            let unused = if SHUTTING_DOWN.load(std::sync::atomic::Ordering::Acquire) {
+                Some(m)
+            } else if let Some(pl) = weak.upgrade() {
+                pl.update(cx, |p, cx| {
+                    if p.mpv.is_none() && !p.shut_down {
+                        p.attach_mpv(m, rx, cx);
+                        if let Some(mpv) = &p.mpv {
+                            mpv.set_f64("volume", p.volume);
+                            mpv.set_flag("mute", p.muted || p.muted_by_sb);
+                            mpv.set_flag("pause", p.paused);
+                            p.apply_buffer_mode();
+                        }
+                        None
+                    } else {
+                        Some(m)
+                    }
+                })
+            } else {
+                Some(m)
+            };
             // Never run Mpv::drop (thread joins + mpv_terminate_destroy) on the UI thread.
             if let Some(extra) = unused {
                 crate::mem::drop_off_thread(extra);
@@ -290,7 +324,7 @@ pub fn prewarm(cx: &mut App) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static STARTED: AtomicBool = AtomicBool::new(false);
     let pl = player(cx);
-    if pl.read(cx).is_live_or_loading() || STARTED.swap(true, Ordering::SeqCst) {
+    if SHUTTING_DOWN.load(Ordering::Acquire) || pl.read(cx).is_live_or_loading() || STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
     prewarm_entity(pl, cx);
@@ -298,7 +332,9 @@ pub fn prewarm(cx: &mut App) {
 
 /// Keeps one idle standby `Player` pre-warmed while below `MAX_LIVE_ENGINES`.
 pub fn prewarm_standby(cx: &mut App) {
-    if cx.try_global::<StandbyPlayer>().is_some_and(|s| s.0.is_some()) {
+    if SHUTTING_DOWN.load(std::sync::atomic::Ordering::Acquire)
+        || cx.try_global::<StandbyPlayer>().is_some_and(|s| s.0.is_some())
+    {
         return;
     }
     let live_count = cx
@@ -481,8 +517,31 @@ impl Player {
             history_recorded: false,
             background_mode: false,
             resume_on_activate: false,
+            shut_down: false,
+            active_load: None,
+            owner: None,
         }
         .with_cx(cx)
+    }
+
+    pub fn set_owner(&mut self, page: WeakEntity<crate::ui::pages::watch::WatchPage>) {
+        self.owner = Some(page);
+    }
+
+    pub fn has_live_owner(&self) -> bool {
+        self.owner.as_ref().is_some_and(|w| w.upgrade().is_some())
+    }
+
+    pub fn is_owned_by_other(&self, page_id: EntityId) -> bool {
+        self.owner
+            .as_ref()
+            .and_then(|w| w.upgrade())
+            .is_some_and(|e| e.entity_id() != page_id)
+    }
+
+    #[cfg(test)]
+    pub fn is_shut_down(&self) -> bool {
+        self.shut_down
     }
 
     fn with_cx(self, _cx: &mut Context<Self>) -> Self {
@@ -569,6 +628,7 @@ impl Player {
     /// Pauses this player while its tab is hidden, remembering whether to resume.
     fn park(&mut self, cx: &mut Context<Self>) {
         self.end_boost();
+        self.active_load = None;
         if !self.paused && self.video.is_some() {
             self.resume_on_activate = true;
             self.set_paused(true);
@@ -610,6 +670,8 @@ impl Player {
 
     /// Releases this player's libmpv engine off the UI thread (used on tab close or LRU eviction).
     pub fn shutdown(&mut self, cx: &mut Context<Self>) {
+        self.shut_down = true;
+        self.active_load = None;
         self.save_progress(true);
         if self.history_recorded {
             if let Some(v) = &self.video {
@@ -679,6 +741,7 @@ impl Player {
             MpvEvent::FileLoaded => {
                 self.seek_target = None;
                 self.loading = false;
+                self.active_load = None;
                 self.eof = false;
                 self.hold_picture = None;
                 if let Some(m) = &self.mpv {
@@ -702,11 +765,13 @@ impl Player {
                             self.fallback_to_ytdlp(cx);
                         } else {
                             self.loading = false;
+                            self.active_load = None;
                             self.error = Some(format!("Playback error: {e}"));
                         }
                     }
                 }
                 if eof {
+                    self.active_load = None;
                     self.on_ended(cx);
                 }
                 cx.notify();
@@ -781,6 +846,7 @@ impl Player {
 
     fn fail_load(&mut self, error: String, cx: &mut Context<Self>) {
         self.loading = false;
+        self.active_load = None;
         self.error = Some(error);
         cx.notify();
     }
@@ -1007,12 +1073,14 @@ impl Player {
         if self.video.as_ref().is_none_or(|current| current.id != video.id) {
             self.rotation = 0;
         }
+        self.shut_down = false;
         self.load_serial += 1;
         self.speed_touched = false;
         self.fallback_tried = false;
         let serial = self.load_serial;
         self.video = Some(video.clone());
         self.loading = true;
+        self.active_load = (!self.background_mode).then(streams::begin_active_load);
         self.error = None;
         self.init_error = None;
         self.time = start.unwrap_or(0.0);
@@ -1038,8 +1106,13 @@ impl Player {
         if let Some(old) = self.frame.take() {
             cx.drop_image(old, None);
         }
+        let fast_info = self.mpv.is_some().then(|| streams::cached(&video.id)).flatten();
         if let Some(mpv) = &self.mpv {
-            let _ = mpv.command(&["stop"]);
+            // Skip `stop` when taking the synchronous fast path: `loadfile replace` replaces
+            // directly without tearing down and reopening the audio output device.
+            if fast_info.is_none() {
+                let _ = mpv.command(&["stop"]);
+            }
             self.hold_picture = Some(mpv.presented_frames());
             mpv.set_flag("pause", start_paused);
             self.apply_buffer_mode();
@@ -1094,44 +1167,38 @@ impl Player {
         // Fast path: when both libmpv and StreamInfo are already hot in RAM
         // (preloaded subscription video, hover prefetch, or prewarmed engine),
         // queue `loadfile` synchronously without spawning a thread or waiting a tick.
-        if self.mpv.is_some() {
-            if let Some(info) = streams::cached(&id) {
-                if let Some(m) = &self.mpv {
-                    m.set_f64("volume", self.volume);
-                    m.set_flag("mute", self.muted || self.muted_by_sb);
-                    self.apply_buffer_mode();
-                }
-                let check_music_bg = self.apply_stream_info(Arc::new(info), &id, resume, explicit_speed, cx);
-                cx.notify();
-                if check_music_bg {
-                    let id_music = id.clone();
-                    cx.spawn(async move |this, cx| {
-                        if blocking(move || crate::api::innertube::is_music(&id_music).unwrap_or(false)).await {
-                            let _ = this.update(cx, |p, cx| {
-                                if p.load_serial == serial && !p.speed_touched {
-                                    p.set_speed_live(1.0);
-                                    cx.notify();
-                                }
-                            });
-                        }
-                    })
-                    .detach();
-                }
-                return;
+        if let Some(info) = fast_info {
+            if let Some(m) = &self.mpv {
+                m.set_f64("volume", self.volume);
+                m.set_flag("mute", self.muted || self.muted_by_sb);
+                self.apply_buffer_mode();
             }
+            let check_music_bg = self.apply_stream_info(Arc::new(info), &id, resume, explicit_speed, cx);
+            cx.notify();
+            if check_music_bg {
+                let id_music = id.clone();
+                cx.spawn(async move |this, cx| {
+                    if blocking(move || crate::api::innertube::is_music(&id_music).unwrap_or(false)).await {
+                        let _ = this.update(cx, |p, cx| {
+                            if p.load_serial == serial && !p.speed_touched {
+                                p.set_speed_live(1.0);
+                                cx.notify();
+                            }
+                        });
+                    }
+                })
+                .detach();
+            }
+            return;
         }
         // Resolve streams (and initialize libmpv off-thread in parallel when needed)
         // so the UI thread never stalls and background tabs pre-buffer seamlessly.
         let need_mpv = self.mpv.is_none();
         let bg_init = self.background_mode || start_paused;
-        let active_priority = !self.background_mode;
         let opts_owned = need_mpv.then(|| mpv_options_for(&s, bg_init));
         cx.spawn(async move |this, cx| {
             let id2 = id.clone();
-            let streams_fut = blocking(move || {
-                let _active = active_priority.then(streams::begin_active_load);
-                streams::get_streams(&id2)
-            });
+            let streams_fut = blocking(move || streams::get_streams(&id2));
             let mpv_fut = async move {
                 let Some(opts_owned) = opts_owned else { return None };
                 let (tx, rx) = futures::channel::mpsc::unbounded::<MpvEvent>();
@@ -1166,6 +1233,7 @@ impl Player {
                         Err(e) => {
                             if p.mpv.is_none() {
                                 p.loading = false;
+                                p.active_load = None;
                                 p.init_error = Some(format!("Could not start the video engine (libmpv): {e}"));
                                 cx.notify();
                                 return;
@@ -1184,6 +1252,7 @@ impl Player {
                     }
                     Err(e) => {
                         p.loading = false;
+                        p.active_load = None;
                         p.error = Some(e.to_string());
                     }
                 }
@@ -1327,9 +1396,8 @@ impl Player {
         let src = if info.hls_only || info.is_live || (info.video.is_empty() && info.muxed.is_empty()) {
             let audio = streams::hls_audio_choice(&info, self.audio_track.as_deref());
             info.hls_url.as_deref().map(|u| {
-                // audio only: mpv reads no video segments
-                if !info.is_live && !self.audio_only {
-                    crate::player::proxy::prefetch_opening(u, self.quality, audio.as_deref(), start.unwrap_or(0.0));
+                if !info.is_live {
+                    crate::player::proxy::prefetch_opening(u, self.quality, audio.as_deref(), start.unwrap_or(0.0), self.audio_only);
                 }
                 crate::player::proxy::local_hls(u, self.quality, audio.as_deref())
             })
@@ -1350,8 +1418,8 @@ impl Player {
             }
         };
         let Some(src) = src else {
-            self.error = Some("No playable stream found".into());
-            self.loading = false;
+            let _ = mpv.command(&["stop"]);
+            self.fail_load("No playable stream found".into(), cx);
             return;
         };
         self.hold_picture = Some(mpv.presented_frames());
@@ -1795,6 +1863,7 @@ impl Player {
         self.video = None;
         self.streams = None;
         self.loading = false;
+        self.active_load = None;
         self.sub_loaded = false;
         self.paused = true;
         self.fps = 0.0;
@@ -2116,6 +2185,7 @@ mod seek_tests {
 
     #[test]
     fn stop_defers_tab_sync_and_volume_live_updates_mute_state() {
+        let _lock = super::gpui_test_lock();
         let platform = gpui_kit::platform::current_platform(true);
         gpui_kit::Application::with_platform(platform).run(|cx| {
             crate::store::init();
@@ -2139,9 +2209,11 @@ mod seek_tests {
                 p.set_volume_live(200.0);
                 assert_eq!(p.volume, 150.0, "volume clamps at 150%");
 
+                p.active_load = Some(crate::api::streams::begin_active_load());
                 p.stop(cx);
                 assert!(p.video.is_none());
                 assert!(p.paused);
+                assert!(p.active_load.is_none(), "stop must release ActiveLoadGuard");
                 // Replicating the exact read `persist_tabs` performs after `stop` returns:
                 cx.defer(move |cx| {
                     assert!(super::player(cx).read(cx).video.is_none());
@@ -2150,11 +2222,18 @@ mod seek_tests {
             });
             // `cx.defer` flushed when `pl.update` finished; quit once the event loop starts.
             assert!(deferred_ran.load(std::sync::atomic::Ordering::SeqCst));
-            // Verify StandbyPlayer allocation and shutdown don't panic or leak.
+            // Verify StandbyPlayer allocation and shutdown guard (no StandbyPlayer resurrected after shutdown).
             let p2 = super::new_player(cx);
             assert_ne!(p2.entity_id(), pl.entity_id());
+            assert!(!p2.read(cx).has_live_owner());
             crate::ui::pip::clear_if_closed(cx);
             super::save_and_shutdown_all(cx);
+            assert!(p2.read(cx).shut_down, "shutdown marks pooled players shut_down");
+            super::prewarm_standby(cx);
+            assert!(
+                cx.try_global::<super::StandbyPlayer>().is_none_or(|s| s.0.is_none()),
+                "prewarm_standby must not resurrect a StandbyPlayer after save_and_shutdown_all"
+            );
             cx.spawn(async move |cx| {
                 cx.update(|cx| cx.quit());
             })

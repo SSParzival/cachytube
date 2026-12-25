@@ -222,6 +222,121 @@ mod link_tests {
         assert!(matches!(&tabs[2].route, Route::Watch { start: Some(s), .. } if (*s - 5.0).abs() < 0.001));
         assert!(!super::pause_matching_tabs(&mut tabs, "missing", 30.0));
     }
+
+    #[test]
+    fn clamp_mini_keeps_miniplayer_below_topbar_and_window_close() {
+        // Dragging all the way to the top-right corner of a 1920x1080 window must keep
+        // the miniplayer strictly below the 50px topbar (and 82px topbar+tabs) so
+        // #mini-close can never overlap #win-close (WindowControlArea::Close).
+        let (r, b, w) = super::clamp_mini((0.0, 2000.0, 400.0), 1920.0, 1080.0, super::MINI_TOP_CLEARANCE_BASE);
+        let h = w * 9.0 / 16.0 + 52.0;
+        let top = 1080.0 - b - h;
+        assert!(r >= 8.0);
+        assert!(top >= 58.0 - 0.01, "expected top >= 58px to clear topbar/#win-close, got {top}");
+
+        let (_, b_tabs, w_tabs) = super::clamp_mini((0.0, 2000.0, 400.0), 1920.0, 1080.0, super::MINI_TOP_CLEARANCE_TABS);
+        let top_tabs = 1080.0 - b_tabs - (w_tabs * 9.0 / 16.0 + 52.0);
+        assert!(top_tabs >= 90.0 - 0.01, "expected top >= 90px with tab bar, got {top_tabs}");
+    }
+
+    #[test]
+    fn miniplayer_stop_with_parked_watch_tab_does_not_panic_or_share_player_across_tabs() {
+        use gpui_kit::*;
+        let _lock = crate::player::controller::gpui_test_lock();
+        let platform = gpui_kit::platform::current_platform(true);
+        gpui_kit::Application::with_platform(platform)
+            .with_assets(crate::assets::Assets)
+            .run(|cx: &mut App| {
+                crate::store::init();
+                gpui_kit::init(cx);
+                cx.set_global(crate::ui::Pal::new(true, crate::store::settings_snapshot().accent));
+                crate::ui::apply_theme(None, cx);
+                crate::player::controller::init(cx);
+
+                // Seed cached StreamInfo stubs so WatchPage does not stall on live YouTube.
+                let opts = WindowOptions::default();
+                let (win, _) = gpui_kit::open_window(opts, cx, |window, cx| {
+                    let app = cx.new(|cx| super::AppView::new(window, cx));
+                    cx.new(|_| super::Shell::new(app))
+                })
+                .expect("open headless window");
+
+                let app = cx.global::<super::AppHandle>().0.upgrade().expect("AppHandle set");
+
+                // 1) Open Video 1 in Tab 1, simulate active playback, then open & switch to Tab 2
+                //    so Tab 1 is parked with `playback: Some(snap)` and Video 1 plays in miniplayer.
+                win.update(cx, |_, window, cx| {
+                    app.update(cx, |a, cx| {
+                        a.go(Route::Watch { id: "headless_v1".into(), playlist: None, start: None }, window, cx);
+                    });
+                })
+                .unwrap();
+                let pl1 = crate::player::controller::player(cx);
+                pl1.update(cx, |p, _| {
+                    p.video = Some(crate::api::types::VideoItem {
+                        id: "headless_v1".into(),
+                        title: "Video 1".into(),
+                        ..Default::default()
+                    });
+                    p.time = 77.5;
+                    p.duration = 300.0;
+                    p.paused = false;
+                });
+                win.update(cx, |_, window, cx| {
+                    app.update(cx, |a, cx| {
+                        a.new_tab(Route::Subscriptions, true, window, cx);
+                    });
+                })
+                .unwrap();
+
+                // Verify Tab 1 is parked with playback snapshot and pl1 is still the active miniplayer.
+                assert_eq!(app.read(cx).tabs.len(), 2);
+                assert_eq!(app.read(cx).active_tab, 1);
+                assert!(app.read(cx).tabs[0].playback.is_some());
+                assert_eq!(crate::player::controller::player(cx).entity_id(), pl1.entity_id());
+
+                // 2) Exact #mini-close action: `player.update(cx, |p, cx| p.stop(cx))`.
+                //    Previously panicked with a GPUI re-entrant entity lease inside persist_tabs!
+                pl1.update(cx, |p, cx| p.stop(cx));
+
+                assert!(pl1.read(cx).video.is_none());
+                let parked = app.read(cx).tabs[0].playback.as_ref().expect("parked snapshot kept");
+                assert!(parked.paused, "stopping miniplayer marks parked Watch tab paused");
+                assert!((parked.time - 77.5).abs() < 0.001);
+                assert!(!cx.windows().is_empty(), "main window must stay open after closing miniplayer");
+
+                // 3) Opening Video 2 on Tab 2 must NOT steal Tab 1's parked WatchPage's Player entity.
+                win.update(cx, |_, window, cx| {
+                    app.update(cx, |a, cx| {
+                        a.go(Route::Watch { id: "headless_v2".into(), playlist: None, start: None }, window, cx);
+                    });
+                })
+                .unwrap();
+                let pl2 = crate::player::controller::player(cx);
+                assert_ne!(
+                    pl2.entity_id(),
+                    pl1.entity_id(),
+                    "opening a new video after #mini-close must not steal parked Tab 1's Player"
+                );
+
+                // 4) Switch to Tab 3 (Video 3) and close Tab 1: Tab 2's pl2 must remain alive/not shut down.
+                win.update(cx, |_, window, cx| {
+                    app.update(cx, |a, cx| {
+                        a.new_tab(Route::Watch { id: "headless_v3".into(), playlist: None, start: None }, true, window, cx);
+                        a.close_tab(0, window, cx);
+                    });
+                })
+                .unwrap();
+                assert!(pl1.read(cx).is_shut_down(), "closing Tab 1 shuts down Tab 1's inactive Player");
+                assert!(!pl2.read(cx).is_shut_down(), "closing Tab 1 must NOT shut down Tab 2's Player");
+
+                crate::player::controller::save_and_shutdown_all(cx);
+                cx.spawn(async move |cx| {
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+    }
 }
 
 pub fn navigate(route: Route, window: &mut Window, cx: &mut App) {
@@ -277,7 +392,7 @@ pub fn set_tab_title_for_page(page_id: EntityId, title: String, cx: &mut App) {
                 a.persist_tabs(cx);
                 if a.page.entity_id() == page_id {
                     let win_title = format!("{title} - Cachytube");
-                    if let Some(w) = cx.active_window() {
+                    if let Some(w) = crate::ui::pip::main_window(cx).or_else(|| cx.active_window()) {
                         let _ = w.update(cx, |_, window, _| window.set_window_title(&win_title));
                     }
                 }
@@ -397,8 +512,11 @@ pub fn go_back_keep_playing(window: &mut Window, cx: &mut App) {
     }
     if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
         app.update(cx, |a, cx| {
+            let active_pl = player(cx).entity_id();
             while matches!(a.history.last(), Some((Route::Watch { .. }, _, _))) {
-                a.history.pop();
+                if let Some((_, dropped, _)) = a.history.pop() {
+                    release_page(dropped, active_pl, cx);
+                }
             }
             if a.history.is_empty() {
                 a.go(Route::Subscriptions, window, cx);
@@ -1035,6 +1153,31 @@ impl AppView {
         // while active so replaced pages are freed immediately on navigation/refresh.
         crate::perf::mark("start page");
         crate::updater::check_on_startup(cx);
+        if !matches!(start, Route::Subscriptions) {
+            // Even when session restore opens on another tab, politely preload top cached
+            // subscription videos once the initial route settles (yields to any active load).
+            cx.spawn(async move |_, cx| {
+                cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
+                let _ = cx.update(|cx| {
+                    let videos = if crate::api::auth::signed_in() {
+                        crate::feed::cached_account_feed().0
+                    } else {
+                        crate::feed::cached_feed(None).0
+                    };
+                    let s = store::settings_snapshot();
+                    let ids = crate::feed::select_preload_candidates(
+                        &videos,
+                        &s,
+                        |id| crate::ui::cards::is_fully_watched(id, cx),
+                        6,
+                    );
+                    if !ids.is_empty() {
+                        crate::api::streams::preload_subscriptions(ids);
+                    }
+                });
+            })
+            .detach();
+        }
         if let Route::Search(q) = &start {
             let q = q.clone();
             tabs[active_tab].search_query = q.clone();
@@ -2738,13 +2881,13 @@ impl AppView {
                 (",", true) | ("<", _) => {
                     let s = pl.speed;
                     pl.set_speed(s - 0.25);
-                    crate::ui::toast(cx, format!("Speed {:.2}x", (s - 0.25).max(0.25)));
+                    crate::ui::toast(cx, format!("Speed {:.2}x", pl.speed));
                     true
                 }
                 (".", true) | (">", _) => {
                     let s = pl.speed;
                     pl.set_speed(s + 0.25);
-                    crate::ui::toast(cx, format!("Speed {:.2}x", s + 0.25));
+                    crate::ui::toast(cx, format!("Speed {:.2}x", pl.speed));
                     true
                 }
                 ("home", _) => {
@@ -2796,7 +2939,7 @@ impl AppView {
                         self.back(window, cx);
                     }
                 } else if let Some(v) = p.read(cx).video.clone() {
-                    self.go(Route::Watch { id: v.id, playlist: None, start: None }, window, cx);
+                    self.open_or_switch_watch_tab(v.id, window, cx);
                 }
             }
             ("n", true) => play_next(cx),
@@ -3189,6 +3332,23 @@ impl AppView {
         )
     }
 
+    fn open_or_switch_watch_tab(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let idx = self.tabs.iter().enumerate().position(|(i, t)| {
+            let r = if i == self.active_tab { &self.route } else { &t.route };
+            matches!(r, Route::Watch { id: tid, .. } if tid == &id)
+                || t.playback.as_ref().is_some_and(|s| s.video.id == id)
+        });
+        if let Some(idx) = idx.filter(|&i| i != self.active_tab) {
+            self.switch_tab(idx, window, cx);
+        } else {
+            self.go(Route::Watch { id, playlist: None, start: None }, window, cx);
+        }
+    }
+
+    fn mini_top_clearance(&self) -> f32 {
+        if self.tabs.len() > 1 { MINI_TOP_CLEARANCE_TABS } else { MINI_TOP_CLEARANCE_BASE }
+    }
+
     fn render_mini_player(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = pal(cx);
         let pl = player(cx);
@@ -3234,16 +3394,7 @@ impl AppView {
                             if std::mem::take(&mut this.mini_dragged) {
                                 return;
                             }
-                            let idx = this.tabs.iter().enumerate().position(|(i, t)| {
-                                let r = if i == this.active_tab { &this.route } else { &t.route };
-                                matches!(r, Route::Watch { id: tid, .. } if tid == &id)
-                                    || t.playback.as_ref().is_some_and(|s| s.video.id == id)
-                            });
-                            if let Some(idx) = idx.filter(|&i| i != this.active_tab) {
-                                this.switch_tab(idx, window, cx);
-                            } else {
-                                this.go(Route::Watch { id: id.clone(), playlist: None, start: None }, window, cx);
-                            }
+                            this.open_or_switch_watch_tab(id.clone(), window, cx);
                         }))
                         .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).truncate().child(
                             crate::api::services::original_title_cached(&video.id)
@@ -3294,7 +3445,8 @@ impl AppView {
                     } else {
                         (d.right - dx, d.bottom - dy, d.w)
                     };
-                    this.mini_geom = clamp_mini((right, bottom, w), vw, vh);
+                    let top_clear = this.mini_top_clearance();
+                    this.mini_geom = clamp_mini((right, bottom, w), vw, vh, top_clear);
                     cx.notify();
                 }))
                 .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_mini_drag(cx)))
@@ -3756,6 +3908,14 @@ impl Render for AppView {
                     let old = std::mem::replace(&mut self.route, r);
                     let old_page = std::mem::replace(&mut self.page, page);
                     self.history.push((old, old_page, old_title));
+                    let active_pl = player(cx).entity_id();
+                    if self.history.len() > 40 {
+                        let (_, dropped, _) = self.history.remove(0);
+                        release_page(dropped, active_pl, cx);
+                    }
+                    for (_, dropped, _) in self.forward.drain(..) {
+                        release_page(dropped, active_pl, cx);
+                    }
                     if let Some(tab) = self.tabs.get_mut(self.active_tab) {
                         tab.route = self.route.clone();
                         tab.page = None;
@@ -3868,9 +4028,10 @@ impl Render for AppView {
                     .child(page_area.flex_1().min_w_0().h_full()),
             );
             {
-                // a smaller window keeps the mini player on screen
+                // a smaller window keeps the mini player on screen and below the top bar / #win-close
                 let vp = window.viewport_size();
-                self.mini_geom = clamp_mini(self.mini_geom, vp.width.into(), vp.height.into());
+                let top_clear = self.mini_top_clearance();
+                self.mini_geom = clamp_mini(self.mini_geom, vp.width.into(), vp.height.into(), top_clear);
             }
             if mini_video(player(cx).read(cx)).is_none() {
                 self.mini_drag = None;
@@ -4157,14 +4318,18 @@ struct MiniDrag {
 
 const MINI_MIN_W: f32 = 260.0;
 const MINI_MAX_W: f32 = 960.0;
+/// Topbar (50px) + margin so the mini player never overlaps `#win-close` (`WindowControlArea::Close`).
+const MINI_TOP_CLEARANCE_BASE: f32 = 58.0;
+/// Topbar (50px) + tab bar (32px) + margin when multiple tabs are open.
+const MINI_TOP_CLEARANCE_TABS: f32 = 90.0;
 
-/// Keeps the mini player (right, bottom, width) inside a vw x vh window.
-fn clamp_mini((right, bottom, w): (f32, f32, f32), vw: f32, vh: f32) -> (f32, f32, f32) {
+/// Keeps the mini player (right, bottom, width) inside a vw x vh window and below `top_clearance`.
+fn clamp_mini((right, bottom, w): (f32, f32, f32), vw: f32, vh: f32, top_clearance: f32) -> (f32, f32, f32) {
     let w = w.clamp(MINI_MIN_W, MINI_MAX_W).min((vw - 16.0).max(MINI_MIN_W));
     // video plus the title strip
     let h = w * 9.0 / 16.0 + 52.0;
     let right = right.clamp(8.0, (vw - w - 8.0).max(8.0));
-    let bottom = bottom.clamp(8.0, (vh - h - 8.0).max(8.0));
+    let bottom = bottom.clamp(8.0, (vh - h - top_clearance).max(8.0));
     (right, bottom, w)
 }
 

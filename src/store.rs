@@ -962,10 +962,14 @@ pub fn playlist_rename(id: i64, name: &str) {
 
 pub fn playlist_delete(id: i64) {
     let conn = db().lock();
-    let _ = conn.execute("DELETE FROM playlists WHERE id=?1 AND protected=0", [id]);
-    let _ = conn.execute("DELETE FROM playlist_items WHERE playlist_id=?1", [id]);
+    let deleted = conn.execute("DELETE FROM playlists WHERE id=?1 AND protected=0", [id]).unwrap_or(0);
+    if deleted > 0 {
+        let _ = conn.execute("DELETE FROM playlist_items WHERE playlist_id=?1", [id]);
+    }
     drop(conn);
-    playlists_changed();
+    if deleted > 0 {
+        playlists_changed();
+    }
 }
 
 pub fn playlist_items(id: i64) -> Vec<VideoItem> {
@@ -1291,6 +1295,15 @@ mod settings_tests {
 
         super::playlist_delete(id);
         assert!(!super::playlists().iter().any(|p| p.id == id));
+
+        // Protected built-in playlists (Watch later / Favorites) must keep their items if delete is called.
+        if let Some(protected) = super::playlists().into_iter().find(|p| p.protected) {
+            let pv = crate::api::types::VideoItem { id: "pl-protected-v1".into(), ..Default::default() };
+            super::playlist_add(protected.id, &pv);
+            super::playlist_delete(protected.id);
+            assert!(super::playlist_contains(protected.id, &pv.id), "protected playlist items must survive delete");
+            super::playlist_remove(protected.id, &pv.id);
+        }
     }
 }
 

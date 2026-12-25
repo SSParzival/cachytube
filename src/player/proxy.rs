@@ -134,7 +134,7 @@ pub(crate) fn pick_master_urls(text: &str, max_height: u32, audio_name: Option<&
 type Body = (Vec<u8>, String);
 
 enum Slot {
-    Pending { warm: bool, generation: u64, at: Instant },
+    Pending { token: u64, warm: bool, generation: u64, at: Instant },
     Ready { body: Body, warm: bool, generation: u64, at: Instant, seq: u64 },
     Failed { at: Instant },
 }
@@ -146,12 +146,29 @@ struct Opening {
     slots: HashMap<String, Slot>,
     bytes: usize,
     seq: u64,
+    next_tok: u64,
 }
 
 impl Opening {
     fn next_seq(&mut self) -> u64 {
         self.seq = self.seq.wrapping_add(1);
         self.seq
+    }
+
+    fn next_token(&mut self) -> u64 {
+        self.next_tok = self.next_tok.wrapping_add(1);
+        self.next_tok
+    }
+
+    /// Replaces `slots[url]` while keeping `self.bytes` strictly equal to the
+    /// sum of all `Slot::Ready` body lengths.
+    fn insert_slot(&mut self, url: String, slot: Slot) {
+        if let Slot::Ready { body, .. } = &slot {
+            self.bytes += body.0.len();
+        }
+        if let Some(Slot::Ready { body: old, .. }) = self.slots.insert(url, slot) {
+            self.bytes = self.bytes.saturating_sub(old.0.len());
+        }
     }
 
     fn evict_expired(&mut self) -> usize {
@@ -217,9 +234,9 @@ impl Opening {
         (self.generation, expired + active_dropped)
     }
 
-    fn claim_active(&mut self, generation: u64, url: &str) -> bool {
+    fn claim_active(&mut self, generation: u64, url: &str) -> Option<u64> {
         if self.generation != generation {
-            return false;
+            return None;
         }
         self.evict_expired();
         if let Some(slot) = self.slots.get_mut(url) {
@@ -229,66 +246,89 @@ impl Opening {
                     *warm = false;
                     *g = generation;
                     *at = Instant::now();
-                    return false;
+                    return None;
                 }
                 Slot::Pending { warm, generation: g, .. } => {
                     *warm = false;
                     *g = generation;
-                    return false;
+                    return None;
                 }
                 Slot::Failed { .. } => {}
             }
         }
         if self.bytes >= OPENING_LIMIT && !self.make_room(1) {
-            return false;
+            return None;
         }
-        self.slots.insert(url.to_owned(), Slot::Pending { warm: false, generation, at: Instant::now() });
-        true
+        let token = self.next_token();
+        self.insert_slot(url.to_owned(), Slot::Pending { token, warm: false, generation, at: Instant::now() });
+        Some(token)
     }
 
-    fn claim_warm_slot(&mut self, url: &str) -> bool {
+    fn claim_warm_slot(&mut self, url: &str) -> Option<u64> {
         self.evict_expired();
         if let Some(slot) = self.slots.get(url) {
             if !matches!(slot, Slot::Failed { .. }) {
-                return false;
+                return None;
             }
         }
-        self.slots.insert(url.to_owned(), Slot::Pending { warm: true, generation: 0, at: Instant::now() });
-        true
+        let token = self.next_token();
+        self.insert_slot(url.to_owned(), Slot::Pending { token, warm: true, generation: 0, at: Instant::now() });
+        Some(token)
     }
 
-    fn finish_active(&mut self, generation: u64, url: &str, body: Option<Body>) {
+    fn finish_active(&mut self, generation: u64, token: u64, url: &str, body: Option<Body>) {
         if self.generation != generation {
+            return;
+        }
+        if !matches!(self.slots.get(url), Some(Slot::Pending { token: t, .. }) if *t == token) {
             return;
         }
         let now = Instant::now();
         let slot = match body {
             Some(b) if self.make_room(b.0.len()) => {
-                self.bytes += b.0.len();
                 let seq = self.next_seq();
                 Slot::Ready { body: b, warm: false, generation, at: now, seq }
             }
             _ => Slot::Failed { at: now },
         };
-        self.slots.insert(url.to_owned(), slot);
+        self.insert_slot(url.to_owned(), slot);
     }
 
-    fn finish_warm_slot(&mut self, url: &str, body: Option<Body>) {
-        // Respect promotion if an active load claimed this URL while our warm fetch was in flight.
+    fn finish_warm_slot(&mut self, token: u64, url: &str, body: Option<Body>) -> bool {
+        // Verify ownership so a stale warm fetch can never clobber a newer Pending/Ready slot
+        // or corrupt `self.bytes`. Respect promotion if an active load claimed our in-flight slot.
         let (warm, generation) = match self.slots.get(url) {
-            Some(Slot::Pending { warm, generation, .. }) => (*warm, *generation),
-            _ => (true, 0),
+            Some(Slot::Pending { token: t, warm, generation, .. }) if *t == token => {
+                if !*warm && *generation == self.generation {
+                    (false, *generation)
+                } else {
+                    (true, 0)
+                }
+            }
+            None | Some(Slot::Failed { .. }) => {
+                let Some(b) = body else { return false };
+                if !self.make_room(b.0.len()) {
+                    return false;
+                }
+                let seq = self.next_seq();
+                self.insert_slot(
+                    url.to_owned(),
+                    Slot::Ready { body: b, warm: true, generation: 0, at: Instant::now(), seq },
+                );
+                return true;
+            }
+            Some(Slot::Ready { .. }) | Some(Slot::Pending { .. }) => return false,
         };
         let now = Instant::now();
-        let slot = match body {
+        let (slot, stored) = match body {
             Some(b) if self.make_room(b.0.len()) => {
-                self.bytes += b.0.len();
                 let seq = self.next_seq();
-                Slot::Ready { body: b, warm, generation, at: now, seq }
+                (Slot::Ready { body: b, warm, generation, at: now, seq }, true)
             }
-            _ => Slot::Failed { at: now },
+            _ => (Slot::Failed { at: now }, false),
         };
-        self.slots.insert(url.to_owned(), slot);
+        self.insert_slot(url.to_owned(), slot);
+        stored
     }
 
     fn take_ready(&mut self, url: &str) -> Option<Body> {
@@ -318,7 +358,7 @@ const WARM_KEEP: Duration = Duration::from_secs(15 * 60);
 const OPENING_WAIT: Duration = Duration::from_secs(12);
 
 /// Starts fetching what mpv asks for first when it opens `master_url` at `start` seconds.
-pub fn prefetch_opening(master_url: &str, max_height: u32, audio: Option<&str>, start: f64) {
+pub fn prefetch_opening(master_url: &str, max_height: u32, audio: Option<&str>, start: f64, audio_only: bool) {
     let (generation, dropped_bytes) = {
         let mut o = OPENING.lock();
         o.get_or_insert_with(Opening::default).begin_opening()
@@ -335,11 +375,16 @@ pub fn prefetch_opening(master_url: &str, max_height: u32, audio: Option<&str>, 
             Some(text)
         });
         let (video, audio) = master.map(|m| pick_master_urls(&m, max_height, audio.as_deref())).unwrap_or_default();
-        for url in [video, audio].into_iter().flatten() {
+        let renditions: Vec<String> = if audio_only {
+            audio.into_iter().collect()
+        } else {
+            [video, audio].into_iter().flatten().collect()
+        };
+        for url in renditions {
             if let Some(cached) = playlist_cache_get(&url) {
                 prefetch_rendition_media(generation, &cached, start);
-            } else if claim(generation, &url) {
-                std::thread::spawn(move || prefetch_rendition(generation, &url, start));
+            } else if let Some(tok) = claim(generation, &url) {
+                std::thread::spawn(move || prefetch_rendition(generation, tok, &url, start));
             }
         }
         std::thread::sleep(OPENING_KEEP);
@@ -366,13 +411,14 @@ pub fn prefetch_opening(master_url: &str, max_height: u32, audio: Option<&str>, 
 /// Synchronously warms rendition playlists plus init and first opening segment(s)
 /// for a video into the bounded multi-video LRU cache (used by subscription
 /// preloading, hover prefetch, and next-in-queue prefetch).
-pub fn prefetch_warm(master_url: &str, max_height: u32, audio: Option<&str>, start: f64, audio_only: bool) {
+/// Returns true if every selected rendition's playlist & opening segments are warm.
+pub fn prefetch_warm(master_url: &str, max_height: u32, audio: Option<&str>, start: f64, audio_only: bool) -> bool {
     let master = playlist_cache_get(master_url).or_else(|| {
         let text = String::from_utf8(fetch_bytes(master_url)?.0).ok()?;
         cache_playlist(master_url, text.clone());
         Some(text)
     });
-    let Some(master) = master else { return };
+    let Some(master) = master else { return false };
     let (video, audio) = pick_master_urls(&master, max_height, audio);
     let renditions: Vec<String> = if audio_only {
         audio.into_iter().collect()
@@ -380,21 +426,28 @@ pub fn prefetch_warm(master_url: &str, max_height: u32, audio: Option<&str>, sta
         [video, audio].into_iter().flatten().collect()
     };
     if renditions.is_empty() {
-        return;
+        return false;
     }
+    let ok = std::sync::atomic::AtomicBool::new(true);
     std::thread::scope(|s| {
         for url in renditions {
-            s.spawn(move || warm_rendition(&url, start));
+            let ok = &ok;
+            s.spawn(move || {
+                if !warm_rendition(&url, start) {
+                    ok.store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
         }
     });
+    ok.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-fn warm_rendition(url: &str, start: f64) {
+fn warm_rendition(url: &str, start: f64) -> bool {
     let text = match playlist_cache_get(url) {
         Some(t) => t,
         None => {
-            let Some((bytes, _)) = fetch_bytes(url) else { return };
-            let Ok(t) = String::from_utf8(bytes) else { return };
+            let Some((bytes, _)) = fetch_bytes(url) else { return false };
+            let Ok(t) = String::from_utf8(bytes) else { return false };
             if t.contains("#EXT-X-ENDLIST") {
                 cache_playlist(url, t.clone());
             }
@@ -402,22 +455,30 @@ fn warm_rendition(url: &str, start: f64) {
         }
     };
     if !text.contains("#EXT-X-ENDLIST") || text.contains("#EXT-X-BYTERANGE") {
-        return;
+        return true;
     }
     let media = opening_media_n(&text, start, WARM_SEGMENTS);
     if media.is_empty() {
-        return;
+        return false;
     }
+    let any_ok = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|s| {
         for seg in media {
-            if claim_warm(&seg) {
+            let any_ok = &any_ok;
+            if let Some(tok) = claim_warm(&seg) {
                 s.spawn(move || {
                     let body = fetch_bytes(&seg);
-                    finish_warm(&seg, body);
+                    if finish_warm(tok, &seg, body) {
+                        any_ok.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                 });
+            } else {
+                // Already cached or in flight for this URL.
+                any_ok.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
     });
+    any_ok.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 fn prefetch_rendition_media(generation: u64, text: &str, start: f64) {
@@ -426,17 +487,17 @@ fn prefetch_rendition_media(generation: u64, text: &str, start: f64) {
         return;
     }
     for media in opening_media_n(text, start, OPENING_SEGMENTS) {
-        if claim(generation, &media) {
+        if let Some(tok) = claim(generation, &media) {
             std::thread::spawn(move || {
                 let body = fetch_bytes(&media);
-                finish(generation, &media, body);
+                finish(generation, tok, &media, body);
             });
         }
     }
 }
 
 /// One rendition's playlist, then its init section and opening segments.
-fn prefetch_rendition(generation: u64, url: &str, start: f64) {
+fn prefetch_rendition(generation: u64, token: u64, url: &str, start: f64) {
     // Re-use a playlist already validated and cached by streams.rs (0 RTT)
     let cached = playlist_cache_get(url);
     let body = if cached.is_some() { None } else { fetch_bytes(url) };
@@ -452,12 +513,12 @@ fn prefetch_rendition(generation: u64, url: &str, start: f64) {
         .filter(|t| t.contains("#EXT-X-ENDLIST") && !t.contains("#EXT-X-BYTERANGE"))
         .map(|t| opening_media_n(t, start, OPENING_SEGMENTS))
         .unwrap_or_default();
-    finish(generation, url, body);
+    finish(generation, token, url, body);
     for media in media {
-        if claim(generation, &media) {
+        if let Some(tok) = claim(generation, &media) {
             std::thread::spawn(move || {
                 let body = fetch_bytes(&media);
-                finish(generation, &media, body);
+                finish(generation, tok, &media, body);
             });
         }
     }
@@ -466,6 +527,7 @@ fn prefetch_rendition(generation: u64, url: &str, start: f64) {
 /// The init section and the segments mpv plays first from `start` seconds, in
 /// order. Opening a stream reads its first segment to learn the format, also
 /// when playback then starts further in, so that one is always included.
+#[cfg(test)]
 fn opening_media(text: &str, start: f64) -> Vec<String> {
     opening_media_n(text, start, OPENING_SEGMENTS)
 }
@@ -500,32 +562,31 @@ fn opening_media_n(text: &str, start: f64, count: usize) -> Vec<String> {
     out
 }
 
-fn claim(generation: u64, url: &str) -> bool {
+fn claim(generation: u64, url: &str) -> Option<u64> {
     let mut o = OPENING.lock();
-    o.as_mut().is_some_and(|o| o.claim_active(generation, url))
+    o.as_mut().and_then(|o| o.claim_active(generation, url))
 }
 
-fn claim_warm(url: &str) -> bool {
+fn claim_warm(url: &str) -> Option<u64> {
     let mut o = OPENING.lock();
     o.get_or_insert_with(Opening::default).claim_warm_slot(url)
 }
 
-fn finish(generation: u64, url: &str, body: Option<Body>) {
+fn finish(generation: u64, token: u64, url: &str, body: Option<Body>) {
     let mut o = OPENING.lock();
     if let Some(o) = o.as_mut() {
-        o.finish_active(generation, url, body);
+        o.finish_active(generation, token, url, body);
     }
     drop(o);
     OPENING_READY.notify_all();
 }
 
-fn finish_warm(url: &str, body: Option<Body>) {
+fn finish_warm(token: u64, url: &str, body: Option<Body>) -> bool {
     let mut o = OPENING.lock();
-    if let Some(o) = o.as_mut() {
-        o.finish_warm_slot(url, body);
-    }
+    let stored = o.as_mut().is_some_and(|o| o.finish_warm_slot(token, url, body));
     drop(o);
     OPENING_READY.notify_all();
+    stored
 }
 
 /// The prefetched body of `url`, waiting while its download is still running.
@@ -1250,15 +1311,23 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
+    /// Serializes tests that share the process-wide `OPENING` cache so concurrent
+    /// `prefetch_opening` calls cannot reset another test's active generation mid-assertion.
+    fn opening_test_lock() -> parking_lot::MutexGuard<'static, ()> {
+        static L: Mutex<()> = Mutex::new(());
+        L.lock()
+    }
+
     /// Puts a ready copy of `url` in the current opening generation, as a finished download would.
     fn put_opening(url: &str, body: &[u8]) {
         let generation = OPENING.lock().get_or_insert_with(Opening::default).generation;
-        assert!(claim(generation, url));
-        finish(generation, url, Some((body.to_vec(), "video/mp4".into())));
+        let tok = claim(generation, url).expect("claim opening slot");
+        finish(generation, tok, url, Some((body.to_vec(), "video/mp4".into())));
     }
 
     #[::core::prelude::v1::test]
     fn opening_copies_are_single_use_and_wait_for_downloads() {
+        let _lock = opening_test_lock();
         put_opening("https://example.test/opening-ready.m4s", b"SEG");
         let (body, mime) = take_opening("https://example.test/opening-ready.m4s").expect("ready copy");
         assert_eq!((body.as_slice(), mime.as_str()), (&b"SEG"[..], "video/mp4"));
@@ -1268,28 +1337,29 @@ mod tests {
         // mpv's request waits for a download still running instead of fetching it again
         let url = "https://example.test/opening-pending.m4s";
         let generation = OPENING.lock().as_ref().unwrap().generation;
-        assert!(claim(generation, url));
-        assert!(!claim(generation, url), "one download per URL");
+        let tok = claim(generation, url).expect("first claim succeeds");
+        assert!(claim(generation, url).is_none(), "one download per URL");
         let waiter = std::thread::spawn(move || take_opening(url));
         std::thread::sleep(Duration::from_millis(50));
-        finish(generation, url, Some((b"LATE".to_vec(), "video/mp4".into())));
+        finish(generation, tok, url, Some((b"LATE".to_vec(), "video/mp4".into())));
         assert_eq!(waiter.join().unwrap().map(|b| b.0), Some(b"LATE".to_vec()));
 
         // a failed download sends mpv upstream at once; a stale generation's download is dropped
         let failed = "https://example.test/opening-failed.m4s";
-        assert!(claim(generation, failed));
-        finish(generation, failed, None);
+        let tok_f = claim(generation, failed).expect("claim failed slot");
+        finish(generation, tok_f, failed, None);
         assert!(take_opening(failed).is_none());
-        finish(generation + 1000, "https://example.test/opening-stale.m4s", Some((b"OLD".to_vec(), "video/mp4".into())));
+        finish(generation + 1000, 999999, "https://example.test/opening-stale.m4s", Some((b"OLD".to_vec(), "video/mp4".into())));
         assert!(take_opening("https://example.test/opening-stale.m4s").is_none());
     }
 
     #[::core::prelude::v1::test]
     fn opening_copies_stay_within_the_limit() {
+        let _lock = opening_test_lock();
         let generation = OPENING.lock().get_or_insert_with(Opening::default).generation;
         let url = "https://example.test/opening-too-big.m4s";
-        assert!(claim(generation, url));
-        finish(generation, url, Some((vec![0; OPENING_LIMIT + 1], "video/mp4".into())));
+        let tok = claim(generation, url).expect("claim big slot");
+        finish(generation, tok, url, Some((vec![0; OPENING_LIMIT + 1], "video/mp4".into())));
         assert!(take_opening(url).is_none(), "a copy over the limit is not kept");
     }
 
@@ -1335,17 +1405,17 @@ https://cdn.test/seg5.m4s
         let u_inflight = "https://example.test/warm-inflight.m4s";
         let active_old = "https://example.test/active-old.m4s";
 
-        assert!(o.claim_warm_slot(u1));
-        assert!(!o.claim_warm_slot(u1), "warm claim deduplicates");
-        o.finish_warm_slot(u1, Some((b"SUB1".to_vec(), "video/mp4".into())));
-        assert!(o.claim_warm_slot(u2));
-        o.finish_warm_slot(u2, Some((b"SUB2".to_vec(), "video/mp4".into())));
-        assert!(o.claim_warm_slot(u_inflight));
+        let t1 = o.claim_warm_slot(u1).expect("claim u1");
+        assert!(o.claim_warm_slot(u1).is_none(), "warm claim deduplicates");
+        assert!(o.finish_warm_slot(t1, u1, Some((b"SUB1".to_vec(), "video/mp4".into()))));
+        let t2 = o.claim_warm_slot(u2).expect("claim u2");
+        assert!(o.finish_warm_slot(t2, u2, Some((b"SUB2".to_vec(), "video/mp4".into()))));
+        let t_inf = o.claim_warm_slot(u_inflight).expect("claim inflight");
         assert_eq!(o.bytes, 8);
 
         let (gen1, _) = o.begin_opening();
-        assert!(o.claim_active(gen1, active_old));
-        o.finish_active(gen1, active_old, Some((b"OLDACT".to_vec(), "video/mp4".into())));
+        let t_old = o.claim_active(gen1, active_old).expect("claim active_old");
+        o.finish_active(gen1, t_old, active_old, Some((b"OLDACT".to_vec(), "video/mp4".into())));
         assert_eq!(o.bytes, 14);
 
         // Starting a new opening drops old active slots but keeps warm subscription preloads.
@@ -1355,9 +1425,9 @@ https://cdn.test/seg5.m4s
         assert!(o.take_ready(active_old).is_none(), "stale active slot dropped");
 
         // Claiming an already-warmed URL promotes it to active without re-downloading.
-        assert!(!o.claim_active(gen2, u1), "already warm: promoted without re-download");
-        assert!(!o.claim_active(gen2, u_inflight), "in-flight warm promoted to active");
-        o.finish_warm_slot(u_inflight, Some((b"FLY".to_vec(), "video/mp4".into())));
+        assert!(o.claim_active(gen2, u1).is_none(), "already warm: promoted without re-download");
+        assert!(o.claim_active(gen2, u_inflight).is_none(), "in-flight warm promoted to active");
+        assert!(o.finish_warm_slot(t_inf, u_inflight, Some((b"FLY".to_vec(), "video/mp4".into()))));
         assert_eq!(o.take_ready(u1).map(|b| b.0), Some(b"SUB1".to_vec()));
         assert_eq!(o.take_ready(u2).map(|b| b.0), Some(b"SUB2".to_vec()));
         assert_eq!(o.take_ready(u_inflight).map(|b| b.0), Some(b"FLY".to_vec()));
@@ -1367,10 +1437,10 @@ https://cdn.test/seg5.m4s
         let half = OPENING_LIMIT / 2 + 1024;
         let big1 = "https://example.test/warm-big-1.m4s";
         let big2 = "https://example.test/warm-big-2.m4s";
-        assert!(o.claim_warm_slot(big1));
-        o.finish_warm_slot(big1, Some((vec![1u8; half], "video/mp4".into())));
-        assert!(o.claim_warm_slot(big2));
-        o.finish_warm_slot(big2, Some((vec![2u8; half], "video/mp4".into())));
+        let tb1 = o.claim_warm_slot(big1).expect("claim big1");
+        assert!(o.finish_warm_slot(tb1, big1, Some((vec![1u8; half], "video/mp4".into()))));
+        let tb2 = o.claim_warm_slot(big2).expect("claim big2");
+        assert!(o.finish_warm_slot(tb2, big2, Some((vec![2u8; half], "video/mp4".into()))));
         assert!(o.take_ready(big1).is_none(), "oldest warm entry evicted to stay under OPENING_LIMIT");
         assert_eq!(o.bytes, half);
         assert_eq!(o.take_ready(big2).map(|b| b.0.len()), Some(half));
@@ -1379,12 +1449,57 @@ https://cdn.test/seg5.m4s
         // Active entry is never evicted to make room for a warm entry.
         let act_big = "https://example.test/act-big.m4s";
         let warm_over = "https://example.test/warm-over.m4s";
-        assert!(o.claim_active(gen2, act_big));
-        o.finish_active(gen2, act_big, Some((vec![9u8; half], "video/mp4".into())));
-        assert!(o.claim_warm_slot(warm_over));
-        o.finish_warm_slot(warm_over, Some((vec![8u8; half], "video/mp4".into())));
+        let ta = o.claim_active(gen2, act_big).expect("claim act_big");
+        o.finish_active(gen2, ta, act_big, Some((vec![9u8; half], "video/mp4".into())));
+        let tw = o.claim_warm_slot(warm_over).expect("claim warm_over");
+        assert!(!o.finish_warm_slot(tw, warm_over, Some((vec![8u8; half], "video/mp4".into()))));
         assert!(o.take_ready(warm_over).is_none(), "warm entry rejected rather than evicting active opening");
         assert_eq!(o.take_ready(act_big).map(|b| b.0.len()), Some(half));
+        assert_eq!(o.bytes, 0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn stale_warm_completion_never_clobbers_newer_slot_or_leaks_bytes() {
+        let mut o = Opening::default();
+        let u = "https://example.test/race-seg0.m4s";
+
+        // 1) Warm fetch claims slot; active load gen 1 promotes it; active load gen 2 drops gen 1
+        //    and starts a fresh download for the same URL.
+        let warm_tok = o.claim_warm_slot(u).expect("warm claim");
+        let (gen1, _) = o.begin_opening();
+        assert!(o.claim_active(gen1, u).is_none(), "promoted in-flight warm");
+        let (gen2, _) = o.begin_opening();
+        let act_tok = o.claim_active(gen2, u).expect("gen2 fresh claim after gen1 dropped");
+
+        // 2) Stale warm fetch fails while gen2 is still Pending -> must NOT overwrite gen2's Pending with Failed.
+        assert!(!o.finish_warm_slot(warm_tok, u, None));
+        assert!(matches!(o.slots.get(u), Some(Slot::Pending { token, .. }) if *token == act_tok));
+
+        // 3) Gen2 finishes with 1000 bytes -> Ready(1000), bytes == 1000.
+        o.finish_active(gen2, act_tok, u, Some((vec![7u8; 1000], "video/mp4".into())));
+        assert_eq!(o.bytes, 1000);
+
+        // 4) Stale warm fetch finishes with None OR Some -> must NOT clobber Ready or inflate bytes.
+        assert!(!o.finish_warm_slot(warm_tok, u, None));
+        assert_eq!(o.bytes, 1000);
+        assert!(!o.finish_warm_slot(warm_tok, u, Some((vec![3u8; 500], "video/mp4".into()))));
+        assert_eq!(o.bytes, 1000);
+
+        // 5) Taking Ready yields gen2's exact payload and drops bytes cleanly back to 0.
+        let body = o.take_ready(u).expect("gen2 ready body intact");
+        assert_eq!(body.0, vec![7u8; 1000]);
+        assert_eq!(o.bytes, 0);
+
+        // 6) If a promoted warm fetch completes after its gen was dropped AND nobody else re-claimed,
+        //    a successful body can still populate the warm cache, while a failure leaves no Failed scar.
+        let u2 = "https://example.test/race-seg1.m4s";
+        let wt2 = o.claim_warm_slot(u2).expect("warm claim u2");
+        let (gen3, _) = o.begin_opening();
+        assert!(o.claim_active(gen3, u2).is_none());
+        let (_gen4, _) = o.begin_opening();
+        assert!(o.finish_warm_slot(wt2, u2, Some((b"SAVED".to_vec(), "video/mp4".into()))));
+        assert_eq!(o.bytes, 5);
+        assert_eq!(o.take_ready(u2).map(|b| b.0), Some(b"SAVED".to_vec()));
         assert_eq!(o.bytes, 0);
     }
 
@@ -1415,6 +1530,7 @@ https://cdn.test/2160.m3u8
 
     #[::core::prelude::v1::test]
     fn loopback_proxy_serves_cached_hls_and_segment_over_keep_alive() {
+        let _lock = opening_test_lock();
         let master_url = "https://cdn.test/keepalive-master.m3u8";
         let media_url = "https://cdn.test/keepalive-1080.m3u8";
         let seg_url = "https://cdn.test/keepalive-seg0.m4s";
@@ -1486,6 +1602,7 @@ https://cdn.test/2160.m3u8
 
     #[::core::prelude::v1::test]
     fn prefetch_warm_serves_playlists_and_first_segments_with_zero_upstream_hits_on_play() {
+        let _lock = opening_test_lock();
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -1557,7 +1674,7 @@ https://cdn.test/2160.m3u8
 
         // Preload via prefetch_warm, then shut down the upstream server completely.
         let master_url = format!("{base}/master.m3u8");
-        prefetch_warm(&master_url, 1080, None, 0.0, false);
+        assert!(prefetch_warm(&master_url, 1080, None, 0.0, false));
         let warm_hits = hits.load(Ordering::SeqCst);
         assert_eq!(warm_hits, 7, "master + 2 rendition playlists + 2 inits + 2 opening segments");
         stop.store(true, Ordering::Relaxed);
@@ -1601,6 +1718,126 @@ https://cdn.test/2160.m3u8
         assert_eq!(get(&a_init), "AINIT");
         assert_eq!(get(a_seg0), "ASEG0");
         assert_eq!(hits.load(Ordering::SeqCst), warm_hits, "zero upstream requests during playback start");
+    }
+
+    #[::core::prelude::v1::test]
+    fn inflight_warm_promoted_by_prefetch_opening_serves_without_duplicate_fetch() {
+        let _lock = opening_test_lock();
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        let base = format!("http://{up_addr}");
+        let master = format!(
+            "#EXTM3U\n\
+             #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a1\",NAME=\"Original\",DEFAULT=YES,URI=\"{base}/audio.m3u8\"\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080,CODECS=\"av01.0.08M.08\",AUDIO=\"a1\"\n\
+             {base}/video.m3u8\n"
+        );
+        let video_pl = format!(
+            "#EXTM3U\n#EXT-X-MAP:URI=\"{base}/v-init.mp4\"\n#EXTINF:5.0,\n{base}/v-seg0.m4s\n#EXTINF:5.0,\n{base}/v-seg1.m4s\n#EXT-X-ENDLIST\n"
+        );
+        let audio_pl = format!(
+            "#EXTM3U\n#EXT-X-MAP:URI=\"{base}/a-init.mp4\"\n#EXTINF:5.0,\n{base}/a-seg0.m4s\n#EXT-X-ENDLIST\n"
+        );
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let seg0_hits = Arc::new(AtomicUsize::new(0));
+        let seg0_started = Arc::new(AtomicBool::new(false));
+        let release_seg0 = Arc::new(AtomicBool::new(false));
+        let (stop2, seg0_hits2, seg0_started2, release_seg02) =
+            (stop.clone(), seg0_hits.clone(), seg0_started.clone(), release_seg0.clone());
+        let (m2, v2, a2) = (master.clone(), video_pl.clone(), audio_pl.clone());
+        upstream.set_nonblocking(true).unwrap();
+        let srv = std::thread::spawn(move || {
+            let mut handlers = Vec::new();
+            while !stop2.load(Ordering::Relaxed) {
+                match upstream.accept() {
+                    Ok((mut sock, _)) => {
+                        let (m, v, a) = (m2.clone(), v2.clone(), a2.clone());
+                        let (sh, ss, rs) = (seg0_hits2.clone(), seg0_started2.clone(), release_seg02.clone());
+                        handlers.push(std::thread::spawn(move || {
+                            sock.set_nonblocking(false).unwrap();
+                            sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                            let mut reader = BufReader::new(sock.try_clone().unwrap());
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            loop {
+                                let mut h = String::new();
+                                if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                                    break;
+                                }
+                            }
+                            let path = line.split_whitespace().nth(1).unwrap_or("");
+                            if path == "/v-seg0.m4s" {
+                                sh.fetch_add(1, Ordering::SeqCst);
+                                ss.store(true, Ordering::SeqCst);
+                                let deadline = Instant::now() + Duration::from_secs(3);
+                                while !rs.load(Ordering::SeqCst) && Instant::now() < deadline {
+                                    std::thread::sleep(Duration::from_millis(5));
+                                }
+                            }
+                            let (ct, body): (&str, &[u8]) = match path {
+                                "/master.m3u8" => ("application/vnd.apple.mpegurl", m.as_bytes()),
+                                "/video.m3u8" => ("application/vnd.apple.mpegurl", v.as_bytes()),
+                                "/audio.m3u8" => ("application/vnd.apple.mpegurl", a.as_bytes()),
+                                "/v-init.mp4" => ("video/mp4", b"VINIT"),
+                                "/v-seg0.m4s" => ("video/mp4", b"VSEG0-DELAYED"),
+                                "/v-seg1.m4s" => ("video/mp4", b"VSEG1"),
+                                "/a-init.mp4" => ("audio/mp4", b"AINIT"),
+                                "/a-seg0.m4s" => ("audio/mp4", b"ASEG0"),
+                                _ => ("text/plain", b"UNEXPECTED"),
+                            };
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = sock.write_all(head.as_bytes());
+                            let _ = sock.write_all(body);
+                        }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in handlers {
+                let _ = h.join();
+            }
+        });
+
+        // Start warm preload on a background thread; wait until /v-seg0.m4s is mid-flight (Slot::Pending).
+        let master_url = format!("{base}/master.m3u8");
+        let m_bg = master_url.clone();
+        let warm_thread = std::thread::spawn(move || prefetch_warm(&m_bg, 1080, None, 0.0, false));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !seg0_started.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(seg0_started.load(Ordering::SeqCst), "warm preload should have started /v-seg0.m4s");
+
+        // User clicks video while /v-seg0.m4s is still Pending: prefetch_opening promotes it instead of re-fetching.
+        prefetch_opening(&master_url, 1080, None, 0.0, false);
+        std::thread::sleep(Duration::from_millis(40));
+
+        // Now a proxy consumer waits on /v-seg0.m4s via take_opening while we release the upstream response.
+        let seg0_url = format!("{base}/v-seg0.m4s");
+        let seg0_url2 = seg0_url.clone();
+        let consumer = std::thread::spawn(move || take_opening(&seg0_url2));
+        std::thread::sleep(Duration::from_millis(30));
+        release_seg0.store(true, Ordering::SeqCst);
+
+        let body = consumer.join().unwrap().expect("take_opening receives promoted in-flight segment");
+        assert_eq!(body.0, b"VSEG0-DELAYED");
+        assert!(warm_thread.join().unwrap(), "prefetch_warm completes cleanly");
+        assert_eq!(seg0_hits.load(Ordering::SeqCst), 1, "promoted in-flight segment must NOT be downloaded twice");
+
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
     }
 }
 

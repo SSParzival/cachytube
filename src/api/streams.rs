@@ -76,40 +76,68 @@ fn wait_for_idle_load() {
 const WARM_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 const WARM_CAP: usize = 128;
 
-fn warmed_map() -> &'static parking_lot::Mutex<std::collections::HashMap<String, std::time::Instant>> {
-    static W: std::sync::OnceLock<parking_lot::Mutex<std::collections::HashMap<String, std::time::Instant>>> =
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WarmProfile {
+    quality: u32,
+    audio_only: bool,
+    codec_pref: String,
+    enhanced_bitrate: bool,
+}
+
+impl WarmProfile {
+    fn from_settings(s: &crate::store::Settings) -> Self {
+        Self {
+            quality: s.default_quality,
+            audio_only: s.audio_only,
+            codec_pref: s.codec_pref.clone(),
+            enhanced_bitrate: s.enhanced_bitrate,
+        }
+    }
+
+    fn current() -> Self {
+        Self::from_settings(&crate::store::settings_snapshot())
+    }
+}
+
+fn warmed_map() -> &'static parking_lot::Mutex<std::collections::HashMap<String, (std::time::Instant, WarmProfile)>> {
+    static W: std::sync::OnceLock<parking_lot::Mutex<std::collections::HashMap<String, (std::time::Instant, WarmProfile)>>> =
         std::sync::OnceLock::new();
     W.get_or_init(Default::default)
 }
 
 fn is_warmed_recently(id: &str) -> bool {
+    let profile = WarmProfile::current();
     let mut w = warmed_map().lock();
-    w.retain(|_, at| at.elapsed() < WARM_TTL);
-    w.contains_key(id) && cache_get(id).is_some()
+    w.retain(|_, (at, _)| at.elapsed() < WARM_TTL);
+    w.get(id).is_some_and(|(_, p)| *p == profile) && cache_get(id).is_some()
 }
 
-fn mark_warmed(id: &str) {
+fn mark_warmed(id: &str, profile: WarmProfile) {
     let mut w = warmed_map().lock();
-    w.retain(|_, at| at.elapsed() < WARM_TTL);
+    w.retain(|_, (at, _)| at.elapsed() < WARM_TTL);
     if w.len() >= WARM_CAP && !w.contains_key(id) {
-        if let Some(oldest) = w.iter().min_by_key(|(_, at)| **at).map(|(k, _)| k.clone()) {
+        if let Some(oldest) = w.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| k.clone()) {
             w.remove(&oldest);
         }
     }
-    w.insert(id.to_string(), std::time::Instant::now());
+    w.insert(id.to_string(), (std::time::Instant::now(), profile));
 }
 
 /// Resolves streams AND warms rendition playlists + opening init/segment 0 in
 /// the proxy cache so opening the video starts from RAM with 0 network RTT.
-fn warm_video(video_id: &str) {
+fn warm_video(video_id: &str, yield_to_active: bool) {
     if video_id.is_empty() || is_warmed_recently(video_id) {
         return;
+    }
+    if yield_to_active {
+        wait_for_idle_load();
     }
     let Ok(info) = get_streams(video_id) else { return };
     if info.is_live {
         return;
     }
     let s = crate::store::settings_snapshot();
+    let profile = WarmProfile::from_settings(&s);
     let start = if s.resume_playback {
         crate::store::history_progress_for(video_id)
             .and_then(|(p, d)| (p > 10.0 && (d <= 0.0 || p < d - 15.0)).then_some(p))
@@ -117,17 +145,26 @@ fn warm_video(video_id: &str) {
     } else {
         0.0
     };
+    let mut warmed_ok = true;
     if info.hls_only || (info.video.is_empty() && info.muxed.is_empty()) {
         if let Some(hls) = info.hls_url.as_deref() {
+            if yield_to_active {
+                wait_for_idle_load();
+            }
             let audio = hls_audio_choice(&info, None);
-            crate::player::proxy::prefetch_warm(hls, s.default_quality, audio.as_deref(), start, s.audio_only);
+            warmed_ok = crate::player::proxy::prefetch_warm(hls, s.default_quality, audio.as_deref(), start, s.audio_only);
         }
     }
     // Skip redundant WEB /player call when the stream client already returned category or speed is 1x.
     if info.is_music.is_none() && (s.default_speed - 1.0).abs() > 0.001 {
+        if yield_to_active {
+            wait_for_idle_load();
+        }
         let _ = crate::api::innertube::is_music(video_id);
     }
-    mark_warmed(video_id);
+    if warmed_ok {
+        mark_warmed(video_id, profile);
+    }
 }
 
 /// Starts resolving and warming a video in the background (e.g. next video in queue).
@@ -138,7 +175,7 @@ pub fn prefetch(video_id: &str) {
     let id = video_id.to_string();
     let _ = std::thread::Builder::new()
         .name("stream-prefetch".into())
-        .spawn(move || warm_video(&id));
+        .spawn(move || warm_video(&id, false));
 }
 
 /// Prefetches and warms a video after the pointer rests on its thumbnail briefly.
@@ -177,7 +214,7 @@ pub fn prefetch_on_hover(video_id: &str) {
                         }
                     }
                 };
-                warm_video(&id);
+                warm_video(&id, false);
             }
         });
     });
@@ -229,8 +266,7 @@ pub fn preload_subscriptions(video_ids: Vec<String>) {
                             q.in_flight.insert(id.clone());
                             id
                         };
-                        wait_for_idle_load();
-                        warm_video(&id);
+                        warm_video(&id, true);
                         {
                             let mut q = m.lock();
                             q.in_flight.remove(&id);
@@ -602,13 +638,19 @@ fn hls_client(video_id: &str, c: HlsClient) -> Result<StreamInfo> {
     if !master_text.contains("#EXTM3U") {
         return Err(anyhow!("{label}: invalid HLS manifest"));
     }
+    info.video = video;
+    // audio renditions (dubbed tracks): only names, the proxy picks the playlist
+    info.audio = audio;
     if !info.is_live {
         // YouTube sometimes serves a manifest whose audio playlists answer 404; mpv
-        // would play the picture silently. Validate audio and fetch the chosen video
-        // rendition playlist in parallel so both land in the proxy cache in 1 RTT.
-        let audio_uri = probe_hls_audio_uri(&master_text);
+        // would play the picture silently. Validate the exact audio rendition selected
+        // for playback and fetch the chosen video rendition playlist in parallel (1 RTT).
+        let audio_choice = hls_audio_choice(&info, None);
+        let (picked_video, picked_audio) =
+            crate::player::proxy::pick_master_urls(&master_text, s.default_quality, audio_choice.as_deref());
+        let audio_uri = picked_audio.as_deref().or_else(|| probe_hls_audio_uri(&master_text));
         let video_uri = (!s.audio_only)
-            .then(|| crate::player::proxy::pick_master_urls(&master_text, s.default_quality, None).0)
+            .then_some(picked_video)
             .flatten()
             .filter(|v| Some(v.as_str()) != audio_uri);
         let (audio_res, video_res) = std::thread::scope(|scope| {
@@ -635,9 +677,6 @@ fn hls_client(video_id: &str, c: HlsClient) -> Result<StreamInfo> {
             }
         }
     }
-    info.video = video;
-    // audio renditions (dubbed tracks): only names, the proxy picks the playlist
-    info.audio = audio;
     info.hls_only = true;
     info.source = c.source;
     if !info.is_live {
@@ -1215,6 +1254,18 @@ mod tests {
             assert_eq!(ACTIVE_LOADS.load(std::sync::atomic::Ordering::Acquire), before + 1);
         }
         assert_eq!(ACTIVE_LOADS.load(std::sync::atomic::Ordering::Acquire), before);
+
+        // Warm profile tracks quality/codec/audio_only so changing playback settings re-warms cleanly.
+        let wid = "unitWarmProfile1";
+        invalidate(wid);
+        cache_put(wid, &StreamInfo { id: wid.into(), title: "Warm".into(), ..Default::default() });
+        let cur = WarmProfile::current();
+        mark_warmed(wid, cur.clone());
+        assert!(is_warmed_recently(wid));
+        let different = WarmProfile { quality: cur.quality.wrapping_add(360), ..cur };
+        mark_warmed(wid, different);
+        assert!(!is_warmed_recently(wid), "stale quality profile must not count as warmed");
+        invalidate(wid);
     }
 
     #[test]

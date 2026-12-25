@@ -155,7 +155,7 @@ impl PlayerView {
             && p.x <= sb.origin.x + sb.size.width
     }
 
-    /// Ends a seek-bar, volume, or speed drag: seeks to where the bar was let go or saves speed.
+    /// Ends a seek-bar, volume, or speed drag: seeks to where the bar was let go or saves volume/speed.
     fn end_drag(&mut self, cx: &mut Context<Self>) {
         if let Some(f) = self.drag_seek.take() {
             self.player.update(cx, |p, cx| {
@@ -164,7 +164,9 @@ impl PlayerView {
                 cx.notify();
             });
         }
-        self.drag_vol = false;
+        if std::mem::take(&mut self.drag_vol) {
+            self.player.read(cx).save_volume();
+        }
         if std::mem::take(&mut self.drag_speed) {
             self.player.read(cx).save_speed();
         }
@@ -394,7 +396,10 @@ impl Render for PlayerView {
                     this.hover_frac = Some(f);
                 } else if this.drag_vol {
                     let f = Self::frac_in(this.vol_bounds.get(), ev.position.x);
-                    this.player.update(cx, |p, _| p.set_volume(f as f64 * 100.0));
+                    this.player.update(cx, |p, cx| {
+                        p.set_volume_live(f as f64 * 100.0);
+                        cx.notify();
+                    });
                 } else if this.drag_speed {
                     let f = Self::frac_in(this.speed_bounds.get(), ev.position.x);
                     this.player.update(cx, |p, cx| {
@@ -1339,7 +1344,7 @@ impl PlayerView {
                                     cx.stop_propagation();
                                     this.drag_vol = true;
                                     let f = Self::frac_in(this.vol_bounds.get(), ev.position.x);
-                                    this.player.update(cx, |p, _| p.set_volume(f as f64 * 100.0));
+                                    this.player.update(cx, |p, _| p.set_volume_live(f as f64 * 100.0));
                                     cx.notify();
                                 }),
                             ),

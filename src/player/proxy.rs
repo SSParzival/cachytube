@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 const FIRST_CHUNK: u64 = 512 << 10; // small first chunk: fast start and seeks
 const CHUNK: u64 = 8 << 20;
 
-const PLAYLIST_CACHE_CAP: usize = 48;
+const PLAYLIST_CACHE_CAP: usize = 96;
 const PLAYLIST_CACHE_TTL: Duration = Duration::from_secs(4 * 3600);
 struct CachedPlaylist {
     text: String,
@@ -114,7 +114,7 @@ fn select_master_variant<'a>(lines: &[&'a str], max_height: u32, audio_name: Opt
     Some((inf, uri, audio))
 }
 
-fn pick_master_urls(text: &str, max_height: u32, audio_name: Option<&str>) -> (Option<String>, Option<String>) {
+pub(crate) fn pick_master_urls(text: &str, max_height: u32, audio_name: Option<&str>) -> (Option<String>, Option<String>) {
     let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     match select_master_variant(&lines, max_height, audio_name) {
         Some((_, uri, audio)) => (Some(uri.to_string()), audio.map(|(_, u)| u)),
@@ -122,37 +122,198 @@ fn pick_master_urls(text: &str, max_height: u32, audio_name: Option<&str>) -> (O
     }
 }
 
-// ---- opening prefetch ----------------------------------------------------
+// ---- opening & warm prefetch ---------------------------------------------
 // mpv opens an HLS video one request at a time: the rendition playlists, then
 // the init section and first segments of each rendition, each a fresh round
-// trip to YouTube. For the video being opened, the proxy fetches those in
-// parallel as soon as it loads, and mpv's requests wait for (or take) the copies.
+// trip to YouTube. For the video being opened (`prefetch_opening`), the proxy
+// fetches those in parallel; for preloaded subscription / hovered videos
+// (`prefetch_warm`), the proxy warms the rendition playlists plus init + first
+// segment into a bounded LRU cache so clicking them starts from RAM (0 RTT).
 
 /// A prefetched response body and its content type.
 type Body = (Vec<u8>, String);
 
 enum Slot {
-    Pending,
-    Ready(Body),
-    Failed,
+    Pending { warm: bool, generation: u64, at: Instant },
+    Ready { body: Body, warm: bool, generation: u64, at: Instant, seq: u64 },
+    Failed { at: Instant },
 }
 
 #[derive(Default)]
 struct Opening {
-    /// bumps with every load so late downloads for the previous one are dropped
+    /// bumps with every active load so stale active-load downloads are dropped
     generation: u64,
     slots: HashMap<String, Slot>,
     bytes: usize,
+    seq: u64,
+}
+
+impl Opening {
+    fn next_seq(&mut self) -> u64 {
+        self.seq = self.seq.wrapping_add(1);
+        self.seq
+    }
+
+    fn evict_expired(&mut self) -> usize {
+        let now = Instant::now();
+        let mut freed = 0usize;
+        self.slots.retain(|_, slot| match slot {
+            Slot::Ready { body, warm, at, .. } => {
+                let ttl = if *warm { WARM_KEEP } else { OPENING_KEEP };
+                if now.saturating_duration_since(*at) >= ttl {
+                    freed += body.0.len();
+                    false
+                } else {
+                    true
+                }
+            }
+            Slot::Pending { at, .. } => now.saturating_duration_since(*at) < Duration::from_secs(60),
+            Slot::Failed { at } => now.saturating_duration_since(*at) < Duration::from_secs(30),
+        });
+        self.bytes = self.bytes.saturating_sub(freed);
+        freed
+    }
+
+    /// Evicts oldest warm `Ready` entries until `self.bytes + needed <= OPENING_LIMIT`.
+    /// Never evicts active-opening entries (`!warm`).
+    fn make_room(&mut self, needed: usize) -> bool {
+        self.evict_expired();
+        if needed > OPENING_LIMIT {
+            return false;
+        }
+        while self.bytes + needed > OPENING_LIMIT {
+            let oldest = self
+                .slots
+                .iter()
+                .filter_map(|(k, slot)| match slot {
+                    Slot::Ready { warm: true, seq, .. } => Some((*seq, k.clone())),
+                    _ => None,
+                })
+                .min_by_key(|(seq, _)| *seq)
+                .map(|(_, k)| k);
+            let Some(key) = oldest else { break };
+            if let Some(Slot::Ready { body, .. }) = self.slots.remove(&key) {
+                self.bytes = self.bytes.saturating_sub(body.0.len());
+            }
+        }
+        self.bytes + needed <= OPENING_LIMIT
+    }
+
+    /// Starts a new active opening generation, dropping stale active entries while
+    /// preserving fresh warm preloaded entries for other videos.
+    fn begin_opening(&mut self) -> (u64, usize) {
+        self.generation += 1;
+        let expired = self.evict_expired();
+        let mut active_dropped = 0usize;
+        self.slots.retain(|_, slot| match slot {
+            Slot::Ready { body, warm: false, .. } => {
+                active_dropped += body.0.len();
+                false
+            }
+            Slot::Pending { warm: false, .. } | Slot::Failed { .. } => false,
+            _ => true,
+        });
+        self.bytes = self.bytes.saturating_sub(active_dropped);
+        (self.generation, expired + active_dropped)
+    }
+
+    fn claim_active(&mut self, generation: u64, url: &str) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        self.evict_expired();
+        if let Some(slot) = self.slots.get_mut(url) {
+            match slot {
+                // Already cached or downloading (e.g. from subscription / hover preload): promote to active.
+                Slot::Ready { warm, generation: g, at, .. } => {
+                    *warm = false;
+                    *g = generation;
+                    *at = Instant::now();
+                    return false;
+                }
+                Slot::Pending { warm, generation: g, .. } => {
+                    *warm = false;
+                    *g = generation;
+                    return false;
+                }
+                Slot::Failed { .. } => {}
+            }
+        }
+        if self.bytes >= OPENING_LIMIT && !self.make_room(1) {
+            return false;
+        }
+        self.slots.insert(url.to_owned(), Slot::Pending { warm: false, generation, at: Instant::now() });
+        true
+    }
+
+    fn claim_warm_slot(&mut self, url: &str) -> bool {
+        self.evict_expired();
+        if let Some(slot) = self.slots.get(url) {
+            if !matches!(slot, Slot::Failed { .. }) {
+                return false;
+            }
+        }
+        self.slots.insert(url.to_owned(), Slot::Pending { warm: true, generation: 0, at: Instant::now() });
+        true
+    }
+
+    fn finish_active(&mut self, generation: u64, url: &str, body: Option<Body>) {
+        if self.generation != generation {
+            return;
+        }
+        let now = Instant::now();
+        let slot = match body {
+            Some(b) if self.make_room(b.0.len()) => {
+                self.bytes += b.0.len();
+                let seq = self.next_seq();
+                Slot::Ready { body: b, warm: false, generation, at: now, seq }
+            }
+            _ => Slot::Failed { at: now },
+        };
+        self.slots.insert(url.to_owned(), slot);
+    }
+
+    fn finish_warm_slot(&mut self, url: &str, body: Option<Body>) {
+        // Respect promotion if an active load claimed this URL while our warm fetch was in flight.
+        let (warm, generation) = match self.slots.get(url) {
+            Some(Slot::Pending { warm, generation, .. }) => (*warm, *generation),
+            _ => (true, 0),
+        };
+        let now = Instant::now();
+        let slot = match body {
+            Some(b) if self.make_room(b.0.len()) => {
+                self.bytes += b.0.len();
+                let seq = self.next_seq();
+                Slot::Ready { body: b, warm, generation, at: now, seq }
+            }
+            _ => Slot::Failed { at: now },
+        };
+        self.slots.insert(url.to_owned(), slot);
+    }
+
+    fn take_ready(&mut self, url: &str) -> Option<Body> {
+        self.evict_expired();
+        if matches!(self.slots.get(url), Some(Slot::Ready { .. })) {
+            let Some(Slot::Ready { body, .. }) = self.slots.remove(url) else { return None };
+            self.bytes = self.bytes.saturating_sub(body.0.len());
+            return Some(body);
+        }
+        None
+    }
 }
 
 static OPENING: Mutex<Option<Opening>> = Mutex::new(None);
 static OPENING_READY: parking_lot::Condvar = parking_lot::Condvar::new();
-/// segments fetched per rendition from the start position
+/// segments fetched per rendition from the start position on active open
 const OPENING_SEGMENTS: usize = 3;
+/// segments fetched per rendition during background warm preload (subscriptions / hover)
+const WARM_SEGMENTS: usize = 1;
 /// what the copies hold at most; each one is freed when mpv takes it
 const OPENING_LIMIT: usize = 32 << 20;
-/// how long copies mpv never asked for (it seeked away, the video was left) are kept
+/// how long active opening copies mpv never asked for are kept
 const OPENING_KEEP: Duration = Duration::from_secs(60);
+/// how long warm preloaded copies (subscriptions / hover) are kept
+const WARM_KEEP: Duration = Duration::from_secs(15 * 60);
 /// how long mpv's request waits for a copy that is still downloading
 const OPENING_WAIT: Duration = Duration::from_secs(12);
 
@@ -160,11 +321,7 @@ const OPENING_WAIT: Duration = Duration::from_secs(12);
 pub fn prefetch_opening(master_url: &str, max_height: u32, audio: Option<&str>, start: f64) {
     let (generation, dropped_bytes) = {
         let mut o = OPENING.lock();
-        let o = o.get_or_insert_with(Opening::default);
-        o.generation += 1;
-        o.slots.clear();
-        let prev = std::mem::replace(&mut o.bytes, 0);
-        (o.generation, prev)
+        o.get_or_insert_with(Opening::default).begin_opening()
     };
     if dropped_bytes > 0 {
         crate::mem::trim_soon();
@@ -179,7 +336,9 @@ pub fn prefetch_opening(master_url: &str, max_height: u32, audio: Option<&str>, 
         });
         let (video, audio) = master.map(|m| pick_master_urls(&m, max_height, audio.as_deref())).unwrap_or_default();
         for url in [video, audio].into_iter().flatten() {
-            if claim(generation, &url) {
+            if let Some(cached) = playlist_cache_get(&url) {
+                prefetch_rendition_media(generation, &cached, start);
+            } else if claim(generation, &url) {
                 std::thread::spawn(move || prefetch_rendition(generation, &url, start));
             }
         }
@@ -188,14 +347,92 @@ pub fn prefetch_opening(master_url: &str, max_height: u32, audio: Option<&str>, 
         {
             let mut o = OPENING.lock();
             if let Some(o) = o.as_mut().filter(|o| o.generation == generation) {
-                o.slots.retain(|_, slot| matches!(slot, Slot::Pending));
-                dropped = std::mem::replace(&mut o.bytes, 0);
+                o.slots.retain(|_, slot| match slot {
+                    Slot::Ready { body, warm: false, generation: g, .. } if *g == generation => {
+                        dropped += body.0.len();
+                        false
+                    }
+                    _ => true,
+                });
+                o.bytes = o.bytes.saturating_sub(dropped);
             }
         }
         if dropped > 0 {
             crate::mem::trim_soon();
         }
     });
+}
+
+/// Synchronously warms rendition playlists plus init and first opening segment(s)
+/// for a video into the bounded multi-video LRU cache (used by subscription
+/// preloading, hover prefetch, and next-in-queue prefetch).
+pub fn prefetch_warm(master_url: &str, max_height: u32, audio: Option<&str>, start: f64, audio_only: bool) {
+    let master = playlist_cache_get(master_url).or_else(|| {
+        let text = String::from_utf8(fetch_bytes(master_url)?.0).ok()?;
+        cache_playlist(master_url, text.clone());
+        Some(text)
+    });
+    let Some(master) = master else { return };
+    let (video, audio) = pick_master_urls(&master, max_height, audio);
+    let renditions: Vec<String> = if audio_only {
+        audio.into_iter().collect()
+    } else {
+        [video, audio].into_iter().flatten().collect()
+    };
+    if renditions.is_empty() {
+        return;
+    }
+    std::thread::scope(|s| {
+        for url in renditions {
+            s.spawn(move || warm_rendition(&url, start));
+        }
+    });
+}
+
+fn warm_rendition(url: &str, start: f64) {
+    let text = match playlist_cache_get(url) {
+        Some(t) => t,
+        None => {
+            let Some((bytes, _)) = fetch_bytes(url) else { return };
+            let Ok(t) = String::from_utf8(bytes) else { return };
+            if t.contains("#EXT-X-ENDLIST") {
+                cache_playlist(url, t.clone());
+            }
+            t
+        }
+    };
+    if !text.contains("#EXT-X-ENDLIST") || text.contains("#EXT-X-BYTERANGE") {
+        return;
+    }
+    let media = opening_media_n(&text, start, WARM_SEGMENTS);
+    if media.is_empty() {
+        return;
+    }
+    std::thread::scope(|s| {
+        for seg in media {
+            if claim_warm(&seg) {
+                s.spawn(move || {
+                    let body = fetch_bytes(&seg);
+                    finish_warm(&seg, body);
+                });
+            }
+        }
+    });
+}
+
+fn prefetch_rendition_media(generation: u64, text: &str, start: f64) {
+    // byte-range playlists share one file and live ones change: leave those to mpv
+    if !text.contains("#EXT-X-ENDLIST") || text.contains("#EXT-X-BYTERANGE") {
+        return;
+    }
+    for media in opening_media_n(text, start, OPENING_SEGMENTS) {
+        if claim(generation, &media) {
+            std::thread::spawn(move || {
+                let body = fetch_bytes(&media);
+                finish(generation, &media, body);
+            });
+        }
+    }
 }
 
 /// One rendition's playlist, then its init section and opening segments.
@@ -206,10 +443,14 @@ fn prefetch_rendition(generation: u64, url: &str, start: f64) {
     let text_ref = cached
         .as_deref()
         .or_else(|| body.as_ref().and_then(|(b, _)| std::str::from_utf8(b).ok()));
-    // byte-range playlists share one file and live ones change: leave those to mpv
+    if cached.is_none() {
+        if let Some(t) = text_ref.filter(|t| t.contains("#EXT-X-ENDLIST")) {
+            cache_playlist(url, t.to_owned());
+        }
+    }
     let media = text_ref
         .filter(|t| t.contains("#EXT-X-ENDLIST") && !t.contains("#EXT-X-BYTERANGE"))
-        .map(|t| opening_media(t, start))
+        .map(|t| opening_media_n(t, start, OPENING_SEGMENTS))
         .unwrap_or_default();
     finish(generation, url, body);
     for media in media {
@@ -226,6 +467,13 @@ fn prefetch_rendition(generation: u64, url: &str, start: f64) {
 /// order. Opening a stream reads its first segment to learn the format, also
 /// when playback then starts further in, so that one is always included.
 fn opening_media(text: &str, start: f64) -> Vec<String> {
+    opening_media_n(text, start, OPENING_SEGMENTS)
+}
+
+fn opening_media_n(text: &str, start: f64, count: usize) -> Vec<String> {
+    if count == 0 {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let (mut segments, mut first, mut at, mut duration) = (0, true, 0.0, 0.0);
     for line in text.lines().map(str::trim) {
@@ -244,7 +492,7 @@ fn opening_media(text: &str, start: f64) -> Vec<String> {
             first = false;
             out.push(line.to_owned());
             segments += 1;
-            if segments == OPENING_SEGMENTS {
+            if segments == count {
                 break;
             }
         }
@@ -254,25 +502,27 @@ fn opening_media(text: &str, start: f64) -> Vec<String> {
 
 fn claim(generation: u64, url: &str) -> bool {
     let mut o = OPENING.lock();
-    let Some(o) = o.as_mut().filter(|o| o.generation == generation && o.bytes < OPENING_LIMIT) else { return false };
-    if o.slots.contains_key(url) {
-        return false;
-    }
-    o.slots.insert(url.to_owned(), Slot::Pending);
-    true
+    o.as_mut().is_some_and(|o| o.claim_active(generation, url))
+}
+
+fn claim_warm(url: &str) -> bool {
+    let mut o = OPENING.lock();
+    o.get_or_insert_with(Opening::default).claim_warm_slot(url)
 }
 
 fn finish(generation: u64, url: &str, body: Option<Body>) {
     let mut o = OPENING.lock();
-    if let Some(o) = o.as_mut().filter(|o| o.generation == generation) {
-        let slot = match body {
-            Some(b) if o.bytes + b.0.len() <= OPENING_LIMIT => {
-                o.bytes += b.0.len();
-                Slot::Ready(b)
-            }
-            _ => Slot::Failed,
-        };
-        o.slots.insert(url.to_owned(), slot);
+    if let Some(o) = o.as_mut() {
+        o.finish_active(generation, url, body);
+    }
+    drop(o);
+    OPENING_READY.notify_all();
+}
+
+fn finish_warm(url: &str, body: Option<Body>) {
+    let mut o = OPENING.lock();
+    if let Some(o) = o.as_mut() {
+        o.finish_warm_slot(url, body);
     }
     drop(o);
     OPENING_READY.notify_all();
@@ -285,14 +535,11 @@ fn take_opening(url: &str) -> Option<Body> {
     let mut o = OPENING.lock();
     loop {
         let state = o.as_mut()?;
+        state.evict_expired();
         match state.slots.get(url)? {
-            Slot::Pending => {}
-            Slot::Failed => return None,
-            Slot::Ready(_) => {
-                let Some(Slot::Ready(body)) = state.slots.remove(url) else { return None };
-                state.bytes = state.bytes.saturating_sub(body.0.len());
-                return Some(body);
-            }
+            Slot::Pending { .. } => {}
+            Slot::Failed { .. } => return None,
+            Slot::Ready { .. } => return state.take_ready(url),
         }
         if OPENING_READY.wait_until(&mut o, deadline).timed_out() {
             return None;
@@ -1075,6 +1322,70 @@ https://cdn.test/seg5.m4s
         assert_eq!(opening_media(media, 10.0), seg(&[0, 2, 3, 4]));
         assert_eq!(opening_media(media, 28.0), seg(&[0, 5]), "past the end: only what exists");
         assert!(opening_media("#EXTM3U\n#EXT-X-ENDLIST\n", 0.0).is_empty());
+        assert_eq!(opening_media_n(media, 0.0, WARM_SEGMENTS), seg(&[0]), "warm preload takes init + first segment only");
+        assert_eq!(opening_media_n(media, 12.0, WARM_SEGMENTS), seg(&[0, 2]), "warm resume keeps first segment + resume segment");
+        assert!(opening_media_n(media, 0.0, 0).is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn warm_cache_survives_opening_and_evicts_lru_within_limit() {
+        let mut o = Opening::default();
+        let u1 = "https://example.test/warm-sub-1.m4s";
+        let u2 = "https://example.test/warm-sub-2.m4s";
+        let u_inflight = "https://example.test/warm-inflight.m4s";
+        let active_old = "https://example.test/active-old.m4s";
+
+        assert!(o.claim_warm_slot(u1));
+        assert!(!o.claim_warm_slot(u1), "warm claim deduplicates");
+        o.finish_warm_slot(u1, Some((b"SUB1".to_vec(), "video/mp4".into())));
+        assert!(o.claim_warm_slot(u2));
+        o.finish_warm_slot(u2, Some((b"SUB2".to_vec(), "video/mp4".into())));
+        assert!(o.claim_warm_slot(u_inflight));
+        assert_eq!(o.bytes, 8);
+
+        let (gen1, _) = o.begin_opening();
+        assert!(o.claim_active(gen1, active_old));
+        o.finish_active(gen1, active_old, Some((b"OLDACT".to_vec(), "video/mp4".into())));
+        assert_eq!(o.bytes, 14);
+
+        // Starting a new opening drops old active slots but keeps warm subscription preloads.
+        let (gen2, dropped) = o.begin_opening();
+        assert_eq!(dropped, 6);
+        assert_eq!(o.bytes, 8);
+        assert!(o.take_ready(active_old).is_none(), "stale active slot dropped");
+
+        // Claiming an already-warmed URL promotes it to active without re-downloading.
+        assert!(!o.claim_active(gen2, u1), "already warm: promoted without re-download");
+        assert!(!o.claim_active(gen2, u_inflight), "in-flight warm promoted to active");
+        o.finish_warm_slot(u_inflight, Some((b"FLY".to_vec(), "video/mp4".into())));
+        assert_eq!(o.take_ready(u1).map(|b| b.0), Some(b"SUB1".to_vec()));
+        assert_eq!(o.take_ready(u2).map(|b| b.0), Some(b"SUB2".to_vec()));
+        assert_eq!(o.take_ready(u_inflight).map(|b| b.0), Some(b"FLY".to_vec()));
+        assert_eq!(o.bytes, 0);
+
+        // LRU eviction: oldest warm entry is evicted when adding entries beyond OPENING_LIMIT.
+        let half = OPENING_LIMIT / 2 + 1024;
+        let big1 = "https://example.test/warm-big-1.m4s";
+        let big2 = "https://example.test/warm-big-2.m4s";
+        assert!(o.claim_warm_slot(big1));
+        o.finish_warm_slot(big1, Some((vec![1u8; half], "video/mp4".into())));
+        assert!(o.claim_warm_slot(big2));
+        o.finish_warm_slot(big2, Some((vec![2u8; half], "video/mp4".into())));
+        assert!(o.take_ready(big1).is_none(), "oldest warm entry evicted to stay under OPENING_LIMIT");
+        assert_eq!(o.bytes, half);
+        assert_eq!(o.take_ready(big2).map(|b| b.0.len()), Some(half));
+        assert_eq!(o.bytes, 0);
+
+        // Active entry is never evicted to make room for a warm entry.
+        let act_big = "https://example.test/act-big.m4s";
+        let warm_over = "https://example.test/warm-over.m4s";
+        assert!(o.claim_active(gen2, act_big));
+        o.finish_active(gen2, act_big, Some((vec![9u8; half], "video/mp4".into())));
+        assert!(o.claim_warm_slot(warm_over));
+        o.finish_warm_slot(warm_over, Some((vec![8u8; half], "video/mp4".into())));
+        assert!(o.take_ready(warm_over).is_none(), "warm entry rejected rather than evicting active opening");
+        assert_eq!(o.take_ready(act_big).map(|b| b.0.len()), Some(half));
+        assert_eq!(o.bytes, 0);
     }
 
     #[::core::prelude::v1::test]
@@ -1171,6 +1482,125 @@ https://cdn.test/2160.m3u8
         assert!(h3.starts_with("HTTP/1.1 200 OK"), "{h3}");
         assert_eq!(b3, b"FAKE_MP4_SEG");
         assert!(take_opening(seg_url).is_none(), "single-use segment must be freed after serving");
+    }
+
+    #[::core::prelude::v1::test]
+    fn prefetch_warm_serves_playlists_and_first_segments_with_zero_upstream_hits_on_play() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        let base = format!("http://{up_addr}");
+        let master = format!(
+            "#EXTM3U\n\
+             #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a1\",NAME=\"Original\",DEFAULT=YES,URI=\"{base}/audio.m3u8\"\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080,CODECS=\"av01.0.08M.08\",AUDIO=\"a1\"\n\
+             {base}/video.m3u8\n"
+        );
+        let video_pl = format!(
+            "#EXTM3U\n#EXT-X-MAP:URI=\"{base}/v-init.mp4\"\n#EXTINF:5.0,\n{base}/v-seg0.m4s\n#EXTINF:5.0,\n{base}/v-seg1.m4s\n#EXT-X-ENDLIST\n"
+        );
+        let audio_pl = format!(
+            "#EXTM3U\n#EXT-X-MAP:URI=\"{base}/a-init.mp4\"\n#EXTINF:5.0,\n{base}/a-seg0.m4s\n#EXTINF:5.0,\n{base}/a-seg1.m4s\n#EXT-X-ENDLIST\n"
+        );
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop2 = stop.clone();
+        let hits2 = hits.clone();
+        let (m2, v2, a2) = (master.clone(), video_pl.clone(), audio_pl.clone());
+        upstream.set_nonblocking(true).unwrap();
+        let srv = std::thread::spawn(move || {
+            while !stop2.load(Ordering::Relaxed) {
+                match upstream.accept() {
+                    Ok((mut sock, _)) => {
+                        sock.set_nonblocking(false).unwrap();
+                        sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                        let mut reader = BufReader::new(sock.try_clone().unwrap());
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        loop {
+                            let mut h = String::new();
+                            if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                                break;
+                            }
+                        }
+                        hits2.fetch_add(1, Ordering::SeqCst);
+                        let path = line.split_whitespace().nth(1).unwrap_or("");
+                        let (ct, body): (&str, &[u8]) = match path {
+                            "/master.m3u8" => ("application/vnd.apple.mpegurl", m2.as_bytes()),
+                            "/video.m3u8" => ("application/vnd.apple.mpegurl", v2.as_bytes()),
+                            "/audio.m3u8" => ("application/vnd.apple.mpegurl", a2.as_bytes()),
+                            "/v-init.mp4" => ("video/mp4", b"VINIT"),
+                            "/v-seg0.m4s" => ("video/mp4", b"VSEG0"),
+                            "/a-init.mp4" => ("audio/mp4", b"AINIT"),
+                            "/a-seg0.m4s" => ("audio/mp4", b"ASEG0"),
+                            _ => ("text/plain", b"UNEXPECTED"),
+                        };
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(head.as_bytes());
+                        let _ = sock.write_all(body);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // Preload via prefetch_warm, then shut down the upstream server completely.
+        let master_url = format!("{base}/master.m3u8");
+        prefetch_warm(&master_url, 1080, None, 0.0, false);
+        let warm_hits = hits.load(Ordering::SeqCst);
+        assert_eq!(warm_hits, 7, "master + 2 rendition playlists + 2 inits + 2 opening segments");
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+
+        // Now playback opens through the local proxy with upstream OFFLINE:
+        // every single master/rendition playlist and init+seg0 must be served 200 OK from RAM.
+        let get = |url: &str| -> String {
+            let rest = url.strip_prefix("http://127.0.0.1:").unwrap();
+            let (port_str, path) = rest.split_once('/').unwrap();
+            let mut s = TcpStream::connect(("127.0.0.1", port_str.parse::<u16>().unwrap())).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            write!(s, "GET /{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").unwrap();
+            let mut resp = Vec::new();
+            s.read_to_end(&mut resp).unwrap();
+            let resp_s = String::from_utf8(resp).unwrap();
+            assert!(resp_s.starts_with("HTTP/1.1 200 OK"), "expected 200 from RAM for {url}, got: {resp_s}");
+            resp_s.split_once("\r\n\r\n").unwrap().1.to_string()
+        };
+
+        let master_body = get(&local_hls(&master_url, 1080, None));
+        let audio_local = master_body
+            .lines()
+            .find(|l| l.starts_with("#EXT-X-MEDIA"))
+            .and_then(|l| hls_attr(l, "URI"))
+            .expect("rewritten audio playlist");
+        let video_local = master_body
+            .lines()
+            .find(|l| l.starts_with("http://127.0.0.1:"))
+            .expect("rewritten video playlist");
+
+        let v_body = get(video_local);
+        let a_body = get(&audio_local);
+        let v_init = v_body.lines().find(|l| l.starts_with("#EXT-X-MAP")).and_then(|l| hls_attr(l, "URI")).unwrap();
+        let v_seg0 = v_body.lines().find(|l| l.starts_with("http://127.0.0.1:")).unwrap();
+        let a_init = a_body.lines().find(|l| l.starts_with("#EXT-X-MAP")).and_then(|l| hls_attr(l, "URI")).unwrap();
+        let a_seg0 = a_body.lines().find(|l| l.starts_with("http://127.0.0.1:")).unwrap();
+
+        assert_eq!(get(&v_init), "VINIT");
+        assert_eq!(get(v_seg0), "VSEG0");
+        assert_eq!(get(&a_init), "AINIT");
+        assert_eq!(get(a_seg0), "ASEG0");
+        assert_eq!(hits.load(Ordering::SeqCst), warm_hits, "zero upstream requests during playback start");
     }
 }
 

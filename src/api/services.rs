@@ -79,7 +79,7 @@ pub fn sponsor_segments(video_id: &str, server: &str, categories: &[String]) -> 
             });
         }
     }
-    out.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap());
+    out.sort_by(|a, b| a.start.total_cmp(&b.start));
     Ok(out)
 }
 

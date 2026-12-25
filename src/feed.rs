@@ -148,9 +148,34 @@ pub fn save_account_feed(v: &[VideoItem]) {
     }
 }
 
+/// Picks up to `limit` top subscription videos worth preloading for instant startup:
+/// skips live streams, upcoming premieres, shorts/filtered items, and videos already
+/// watched to completion (partially watched videos stay eligible so resuming is instant).
+pub fn select_preload_candidates(
+    videos: &[VideoItem],
+    settings: &store::Settings,
+    is_watched: impl Fn(&str) -> bool,
+    limit: usize,
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(limit.min(videos.len()));
+    let mut seen = std::collections::HashSet::new();
+    for v in videos {
+        if out.len() >= limit {
+            break;
+        }
+        if v.id.is_empty() || v.is_live || v.is_upcoming || store::is_filtered(v, settings) || is_watched(&v.id) {
+            continue;
+        }
+        if seen.insert(v.id.as_str()) {
+            out.push(v.id.clone());
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::sort_feed;
+    use super::{select_preload_candidates, sort_feed};
     use crate::api::types::VideoItem;
 
     fn v(id: &str, ts: Option<i64>, live: bool) -> VideoItem {
@@ -164,5 +189,29 @@ mod tests {
         sort_feed(&mut f);
         let ids: Vec<&str> = f.iter().map(|x| x.id.as_str()).collect();
         assert_eq!(ids, ["live", "new", "mid", "old", "undated"]);
+    }
+
+    #[test]
+    fn preload_candidates_skip_live_upcoming_shorts_watched_and_duplicates() {
+        let s = crate::store::Settings::default();
+        let mut upcoming = v("up", Some(1000), false);
+        upcoming.is_upcoming = true;
+        let mut short = v("sh", Some(950), false);
+        short.is_short = true;
+        let feed = vec![
+            v("live", None, true),
+            upcoming,
+            short,
+            v("done", Some(900), false),
+            v("v1", Some(850), false),
+            v("v1", Some(850), false),
+            v("v2", Some(800), false),
+            v("v3", Some(750), false),
+            v("v4", Some(700), false),
+        ];
+        let picked = select_preload_candidates(&feed, &s, |id| id == "done", 3);
+        assert_eq!(picked, vec!["v1", "v2", "v3"]);
+        assert!(select_preload_candidates(&[], &s, |_| false, 6).is_empty());
+        assert!(select_preload_candidates(&feed, &s, |_| false, 0).is_empty());
     }
 }

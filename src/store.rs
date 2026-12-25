@@ -534,6 +534,11 @@ pub struct Subscription {
 /// resized), so they come from memory; any change drops the copy.
 static SUBS: RwLock<Option<Arc<Vec<Subscription>>>> = RwLock::new(None);
 static PROFILES: RwLock<Option<Arc<Vec<Profile>>>> = RwLock::new(None);
+static PLAYLISTS: RwLock<Option<Arc<Vec<LocalPlaylist>>>> = RwLock::new(None);
+
+fn playlists_changed() {
+    *PLAYLISTS.write() = None;
+}
 
 fn cached<T>(slot: &RwLock<Option<Arc<T>>>, load: impl FnOnce() -> T) -> Arc<T> {
     if let Some(v) = slot.read().clone() {
@@ -912,27 +917,30 @@ pub struct LocalPlaylist {
 }
 
 pub fn playlists() -> Vec<LocalPlaylist> {
-    let conn = db().lock();
-    let mut st = conn
-        .prepare(
-            "SELECT p.id, p.name, p.protected, (SELECT COUNT(*) FROM playlist_items i WHERE i.playlist_id=p.id),
-                    (SELECT json FROM playlist_items i WHERE i.playlist_id=p.id ORDER BY position LIMIT 1)
-             FROM playlists p ORDER BY p.protected DESC, p.created_at",
-        )
-        .unwrap();
-    st.query_map([], |r| {
-        let j: Option<String> = r.get(4)?;
-        Ok(LocalPlaylist {
-            id: r.get(0)?,
-            name: r.get(1)?,
-            protected: r.get::<_, i64>(2)? != 0,
-            count: r.get::<_, i64>(3)? as usize,
-            thumbnail: j.and_then(|j| serde_json::from_str::<VideoItem>(&j).ok()).map(|v| v.thumbnail),
+    (*cached(&PLAYLISTS, || {
+        let conn = db().lock();
+        let mut st = conn
+            .prepare(
+                "SELECT p.id, p.name, p.protected, (SELECT COUNT(*) FROM playlist_items i WHERE i.playlist_id=p.id),
+                        (SELECT json FROM playlist_items i WHERE i.playlist_id=p.id ORDER BY position LIMIT 1)
+                 FROM playlists p ORDER BY p.protected DESC, p.created_at",
+            )
+            .unwrap();
+        st.query_map([], |r| {
+            let j: Option<String> = r.get(4)?;
+            Ok(LocalPlaylist {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                protected: r.get::<_, i64>(2)? != 0,
+                count: r.get::<_, i64>(3)? as usize,
+                thumbnail: j.and_then(|j| serde_json::from_str::<VideoItem>(&j).ok()).map(|v| v.thumbnail),
+            })
         })
-    })
-    .unwrap()
-    .filter_map(Result::ok)
-    .collect()
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect()
+    }))
+    .clone()
 }
 
 pub fn playlist_create(name: &str) -> i64 {
@@ -941,17 +949,23 @@ pub fn playlist_create(name: &str) -> i64 {
         "INSERT INTO playlists(name, created_at) VALUES (?1, ?2)",
         params![name, crate::api::json::now()],
     );
-    conn.last_insert_rowid()
+    let id = conn.last_insert_rowid();
+    drop(conn);
+    playlists_changed();
+    id
 }
 
 pub fn playlist_rename(id: i64, name: &str) {
     let _ = db().lock().execute("UPDATE playlists SET name=?2 WHERE id=?1", params![id, name]);
+    playlists_changed();
 }
 
 pub fn playlist_delete(id: i64) {
     let conn = db().lock();
     let _ = conn.execute("DELETE FROM playlists WHERE id=?1 AND protected=0", [id]);
     let _ = conn.execute("DELETE FROM playlist_items WHERE playlist_id=?1", [id]);
+    drop(conn);
+    playlists_changed();
 }
 
 pub fn playlist_items(id: i64) -> Vec<VideoItem> {
@@ -977,6 +991,8 @@ pub fn playlist_add(id: i64, v: &VideoItem) {
             params![id, v.id, j, crate::api::json::now(), pos],
         );
     }
+    drop(conn);
+    playlists_changed();
 }
 
 pub fn playlist_remove(id: i64, video_id: &str) {
@@ -984,6 +1000,7 @@ pub fn playlist_remove(id: i64, video_id: &str) {
         "DELETE FROM playlist_items WHERE playlist_id=?1 AND video_id=?2",
         params![id, video_id],
     );
+    playlists_changed();
 }
 
 pub fn playlist_contains(id: i64, video_id: &str) -> bool {
@@ -1016,6 +1033,8 @@ pub fn playlist_move(id: i64, video_id: &str, delta: i64) {
             params![id, vid, i as i64],
         );
     }
+    drop(conn);
+    playlists_changed();
 }
 
 pub fn saved_playlists() -> Vec<crate::api::types::PlaylistItem> {
@@ -1252,6 +1271,26 @@ mod settings_tests {
         assert!(!s.video_wheel_volume);
         assert!(!s.hide_home_feed);
         assert!(!s.always_scrollbars);
+    }
+
+    #[test]
+    fn playlists_cache_invalidates_on_mutations() {
+        super::init();
+        let id = super::playlist_create("Cache Test PL");
+        assert!(super::playlists().iter().any(|p| p.id == id && p.name == "Cache Test PL" && p.count == 0));
+
+        super::playlist_rename(id, "Renamed Cache PL");
+        assert!(super::playlists().iter().any(|p| p.id == id && p.name == "Renamed Cache PL"));
+
+        let v = crate::api::types::VideoItem { id: "pl-cache-v1".into(), thumbnail: "https://t/1.jpg".into(), ..Default::default() };
+        super::playlist_add(id, &v);
+        assert!(super::playlists().iter().any(|p| p.id == id && p.count == 1 && p.thumbnail.as_deref() == Some("https://t/1.jpg")));
+
+        super::playlist_remove(id, &v.id);
+        assert!(super::playlists().iter().any(|p| p.id == id && p.count == 0));
+
+        super::playlist_delete(id);
+        assert!(!super::playlists().iter().any(|p| p.id == id));
     }
 }
 

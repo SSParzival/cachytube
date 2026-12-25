@@ -10,6 +10,11 @@ use std::process::Command;
 const VR_VERSION: &str = "1.65.10";
 const VR_UA: &str = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
 
+/// Non-blocking in-memory cache lookup so clicking a prefetched video starts synchronously.
+pub fn cached(video_id: &str) -> Option<StreamInfo> {
+    cache_get(video_id)
+}
+
 /// Resolves playable streams for a video (cached for a few hours).
 ///
 /// YouTube now cuts anonymous Innertube stream URLs off after ~1 MB unless the
@@ -30,31 +35,225 @@ pub fn get_streams(video_id: &str) -> Result<StreamInfo> {
     Ok(info)
 }
 
-/// Starts resolving streams in the background (e.g. when hovering a thumbnail).
+/// Counts in-flight user-initiated video opens so background subscription
+/// preloading yields network bandwidth to the video the user actually clicked.
+static ACTIVE_LOADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn load_idle_sync() -> &'static (parking_lot::Mutex<()>, parking_lot::Condvar) {
+    static S: std::sync::OnceLock<(parking_lot::Mutex<()>, parking_lot::Condvar)> = std::sync::OnceLock::new();
+    S.get_or_init(|| (parking_lot::Mutex::new(()), parking_lot::Condvar::new()))
+}
+
+pub struct ActiveLoadGuard;
+
+impl Drop for ActiveLoadGuard {
+    fn drop(&mut self) {
+        if ACTIVE_LOADS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+            let (m, cv) = load_idle_sync();
+            let _g = m.lock();
+            cv.notify_all();
+        }
+    }
+}
+
+pub fn begin_active_load() -> ActiveLoadGuard {
+    ACTIVE_LOADS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    ActiveLoadGuard
+}
+
+fn wait_for_idle_load() {
+    use std::sync::atomic::Ordering;
+    if ACTIVE_LOADS.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let (m, cv) = load_idle_sync();
+    let mut g = m.lock();
+    while ACTIVE_LOADS.load(Ordering::Acquire) > 0 {
+        cv.wait_for(&mut g, std::time::Duration::from_secs(2));
+    }
+}
+
+const WARM_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+const WARM_CAP: usize = 128;
+
+fn warmed_map() -> &'static parking_lot::Mutex<std::collections::HashMap<String, std::time::Instant>> {
+    static W: std::sync::OnceLock<parking_lot::Mutex<std::collections::HashMap<String, std::time::Instant>>> =
+        std::sync::OnceLock::new();
+    W.get_or_init(Default::default)
+}
+
+fn is_warmed_recently(id: &str) -> bool {
+    let mut w = warmed_map().lock();
+    w.retain(|_, at| at.elapsed() < WARM_TTL);
+    w.contains_key(id) && cache_get(id).is_some()
+}
+
+fn mark_warmed(id: &str) {
+    let mut w = warmed_map().lock();
+    w.retain(|_, at| at.elapsed() < WARM_TTL);
+    if w.len() >= WARM_CAP && !w.contains_key(id) {
+        if let Some(oldest) = w.iter().min_by_key(|(_, at)| **at).map(|(k, _)| k.clone()) {
+            w.remove(&oldest);
+        }
+    }
+    w.insert(id.to_string(), std::time::Instant::now());
+}
+
+/// Resolves streams AND warms rendition playlists + opening init/segment 0 in
+/// the proxy cache so opening the video starts from RAM with 0 network RTT.
+fn warm_video(video_id: &str) {
+    if video_id.is_empty() || is_warmed_recently(video_id) {
+        return;
+    }
+    let Ok(info) = get_streams(video_id) else { return };
+    if info.is_live {
+        return;
+    }
+    let s = crate::store::settings_snapshot();
+    let start = if s.resume_playback {
+        crate::store::history_progress_for(video_id)
+            .and_then(|(p, d)| (p > 10.0 && (d <= 0.0 || p < d - 15.0)).then_some(p))
+            .unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    if info.hls_only || (info.video.is_empty() && info.muxed.is_empty()) {
+        if let Some(hls) = info.hls_url.as_deref() {
+            let audio = hls_audio_choice(&info, None);
+            crate::player::proxy::prefetch_warm(hls, s.default_quality, audio.as_deref(), start, s.audio_only);
+        }
+    }
+    // Skip redundant WEB /player call when the stream client already returned category or speed is 1x.
+    if info.is_music.is_none() && (s.default_speed - 1.0).abs() > 0.001 {
+        let _ = crate::api::innertube::is_music(video_id);
+    }
+    mark_warmed(video_id);
+}
+
+/// Starts resolving and warming a video in the background (e.g. next video in queue).
 pub fn prefetch(video_id: &str) {
-    if cache_get(video_id).is_some() {
+    if video_id.is_empty() || is_warmed_recently(video_id) {
         return;
     }
     let id = video_id.to_string();
-    std::thread::spawn(move || {
-        let _ = get_streams(&id);
-        // playback picks its speed from this too (music always starts at 1x)
-        let _ = crate::api::innertube::is_music(&id);
-    });
+    let _ = std::thread::Builder::new()
+        .name("stream-prefetch".into())
+        .spawn(move || warm_video(&id));
 }
 
-/// Prefetches after the pointer rests on a thumbnail for a moment.
+/// Prefetches and warms a video after the pointer rests on its thumbnail briefly.
+/// Uses a single reusable worker thread so sweeping across cards spawns zero extra threads.
 pub fn prefetch_on_hover(video_id: &str) {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, Ordering::SeqCst) + 1;
-    let id = video_id.to_string();
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(180));
-        if SEQ.load(Ordering::SeqCst) == seq {
-            prefetch(&id);
+    if video_id.is_empty() || is_warmed_recently(video_id) {
+        return;
+    }
+    struct HoverState {
+        pending: Option<(String, std::time::Instant)>,
+    }
+    static HOVER: std::sync::OnceLock<(parking_lot::Mutex<HoverState>, parking_lot::Condvar)> =
+        std::sync::OnceLock::new();
+    let state = HOVER.get_or_init(|| {
+        let pair = (parking_lot::Mutex::new(HoverState { pending: None }), parking_lot::Condvar::new());
+        pair
+    });
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("hover-prefetch".into()).spawn(|| {
+            let (m, cv) = HOVER.get().unwrap();
+            loop {
+                let id = {
+                    let mut st = m.lock();
+                    loop {
+                        match st.pending.clone() {
+                            None => cv.wait(&mut st),
+                            Some((id, due)) => {
+                                let now = std::time::Instant::now();
+                                if now >= due {
+                                    st.pending = None;
+                                    break id;
+                                }
+                                cv.wait_until(&mut st, due);
+                            }
+                        }
+                    }
+                };
+                warm_video(&id);
+            }
+        });
+    });
+    let (m, cv) = state;
+    let mut st = m.lock();
+    st.pending = Some((video_id.to_string(), std::time::Instant::now() + std::time::Duration::from_millis(100)));
+    cv.notify_one();
+}
+
+/// Preloads the top subscription videos in the background on a small bounded
+/// worker pool (max 2 concurrent) so opening them feels instantaneous while
+/// staying polite to YouTube and yielding to any active user video load.
+pub fn preload_subscriptions(video_ids: Vec<String>) {
+    const MAX_BATCH: usize = 6;
+    const WORKERS: usize = 2;
+
+    let batch: Vec<String> = video_ids
+        .into_iter()
+        .filter(|id| !id.is_empty() && !is_warmed_recently(id))
+        .take(MAX_BATCH)
+        .collect();
+    if batch.is_empty() {
+        return;
+    }
+
+    #[derive(Default)]
+    struct SubQueue {
+        ids: std::collections::VecDeque<String>,
+        in_flight: std::collections::HashSet<String>,
+    }
+    static SUBS: std::sync::OnceLock<(parking_lot::Mutex<SubQueue>, parking_lot::Condvar)> =
+        std::sync::OnceLock::new();
+    let state = SUBS.get_or_init(|| (parking_lot::Mutex::new(SubQueue::default()), parking_lot::Condvar::new()));
+
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        for idx in 0..WORKERS {
+            let _ = std::thread::Builder::new()
+                .name(format!("sub-preload-{idx}"))
+                .spawn(|| {
+                    let (m, cv) = SUBS.get().unwrap();
+                    loop {
+                        let id = {
+                            let mut q = m.lock();
+                            while q.ids.is_empty() {
+                                cv.wait(&mut q);
+                            }
+                            let id = q.ids.pop_front().unwrap();
+                            q.in_flight.insert(id.clone());
+                            id
+                        };
+                        wait_for_idle_load();
+                        warm_video(&id);
+                        {
+                            let mut q = m.lock();
+                            q.in_flight.remove(&id);
+                        }
+                        // Polite spacing between background preloads so YouTube never sees a burst.
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                    }
+                });
         }
     });
+
+    let (m, cv) = state;
+    {
+        let mut q = m.lock();
+        // Replace stale queued items from an earlier feed/profile with the latest visible top videos.
+        q.ids.clear();
+        for id in batch {
+            if !q.in_flight.contains(&id) && !q.ids.contains(&id) {
+                q.ids.push_back(id);
+            }
+        }
+    }
+    cv.notify_all();
 }
 
 /// Pre-warms the anonymous visitor ID on a background thread during startup so
@@ -193,10 +392,12 @@ fn cache_put(id: &str, info: &StreamInfo) {
 /// Forgets every resolved stream (after switching the playback client).
 pub fn clear_cache() {
     cache().lock().clear();
+    warmed_map().lock().clear();
 }
 
 pub fn invalidate(id: &str) {
     cache().lock().remove(id);
+    warmed_map().lock().remove(id);
 }
 
 fn inflight_lock(id: &str) -> std::sync::Arc<parking_lot::Mutex<()>> {
@@ -403,17 +604,34 @@ fn hls_client(video_id: &str, c: HlsClient) -> Result<StreamInfo> {
     }
     if !info.is_live {
         // YouTube sometimes serves a manifest whose audio playlists answer 404; mpv
-        // would play the picture silently. Validate once and cache in the proxy (0 RTT).
-        if let Some(audio_uri) = probe_hls_audio_uri(&master_text) {
-            match http::get_text(audio_uri) {
+        // would play the picture silently. Validate audio and fetch the chosen video
+        // rendition playlist in parallel so both land in the proxy cache in 1 RTT.
+        let audio_uri = probe_hls_audio_uri(&master_text);
+        let video_uri = (!s.audio_only)
+            .then(|| crate::player::proxy::pick_master_urls(&master_text, s.default_quality, None).0)
+            .flatten()
+            .filter(|v| Some(v.as_str()) != audio_uri);
+        let (audio_res, video_res) = std::thread::scope(|scope| {
+            let v_handle = video_uri.as_deref().map(|u| scope.spawn(move || http::get_text(u)));
+            let a_res = audio_uri.map(http::get_text);
+            let v_res = v_handle.and_then(|h| h.join().ok());
+            (a_res, v_res)
+        });
+        if let (Some(u), Some(res)) = (audio_uri, audio_res) {
+            match res {
                 Ok(audio_text) if audio_text.contains("#EXTM3U") => {
-                    crate::player::proxy::cache_playlist(audio_uri, audio_text);
+                    crate::player::proxy::cache_playlist(u, audio_text);
                 }
                 Ok(_) => return Err(anyhow!("{label}: HLS audio playlist unavailable")),
                 Err(e) => {
                     eprintln!("[streams] {video_id}: HLS audio playlist unusable: {e}");
                     return Err(anyhow!("{label}: HLS audio playlist unavailable"));
                 }
+            }
+        }
+        if let (Some(u), Some(Ok(video_text))) = (video_uri.as_deref(), video_res) {
+            if video_text.contains("#EXTM3U") {
+                crate::player::proxy::cache_playlist(u, video_text);
             }
         }
     }
@@ -676,6 +894,9 @@ fn parse_player(r: &Value) -> StreamInfo {
         .and_then(Value::as_str)
     {
         info.storyboard = parse_storyboard(spec);
+    }
+    if let Some(music) = info.is_music {
+        crate::api::innertube::seed_is_music(&info.id, music);
     }
     sort_formats(&mut info);
     info
@@ -967,12 +1188,33 @@ mod tests {
         assert_eq!(info.is_music, Some(true));
 
         let r2 = serde_json::json!({
+            "videoDetails": {"videoId": "vidMusicTest2"},
             "microformat": {"playerMicroformatRenderer": {"category": "Gaming"}},
             "streamingData": {}
         });
         let info2 = parse_player(&r2);
         assert_eq!(info2.loudness_db, None);
         assert_eq!(info2.is_music, Some(false));
+        assert_eq!(crate::api::innertube::is_music_cached("vidMusicTest2"), Some(false));
+    }
+
+    #[test]
+    fn cached_lookup_and_active_load_guard() {
+        let id = "unitCachedStream1";
+        invalidate(id);
+        assert!(cached(id).is_none());
+        let info = StreamInfo { id: id.into(), title: "Instant".into(), ..Default::default() };
+        cache_put(id, &info);
+        assert_eq!(cached(id).map(|i| i.title), Some("Instant".into()));
+        invalidate(id);
+        assert!(cached(id).is_none());
+
+        let before = ACTIVE_LOADS.load(std::sync::atomic::Ordering::Acquire);
+        {
+            let _g = begin_active_load();
+            assert_eq!(ACTIVE_LOADS.load(std::sync::atomic::Ordering::Acquire), before + 1);
+        }
+        assert_eq!(ACTIVE_LOADS.load(std::sync::atomic::Ordering::Acquire), before);
     }
 
     #[test]

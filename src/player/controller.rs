@@ -108,6 +108,12 @@ impl Global for PlayerHandle {}
 struct PlayerPool(Vec<WeakEntity<Player>>);
 impl Global for PlayerPool {}
 
+/// One idle pre-warmed `Player` (with `libmpv` initialized off-thread) so opening
+/// a second or subsequent video never stalls waiting for `Mpv::new`.
+#[derive(Default)]
+struct StandbyPlayer(Option<Entity<Player>>);
+impl Global for StandbyPlayer {}
+
 #[derive(Default)]
 struct PendingQueue(Option<(Vec<VideoItem>, usize)>);
 impl Global for PendingQueue {}
@@ -133,6 +139,7 @@ pub fn init(cx: &mut App) {
     let p = cx.new(Player::new);
     cx.set_global(PlayerHandle(p.clone()));
     cx.set_global(PlayerPool(vec![p.downgrade()]));
+    cx.set_global(StandbyPlayer::default());
     cx.set_global(PendingQueue::default());
 }
 
@@ -142,11 +149,28 @@ pub fn init(cx: &mut App) {
 const MAX_LIVE_ENGINES: usize = 5;
 
 /// Allocates a dedicated `Player` entity for a Watch page and registers it in the pool.
+/// Reuses the pre-warmed standby player when available so `libmpv` is already hot.
 pub fn new_player(cx: &mut App) -> Entity<Player> {
-    let p = cx.new(Player::new);
+    let p = cx
+        .try_global::<StandbyPlayer>()
+        .and_then(|s| s.0.as_ref().map(|_| ()))
+        .and_then(|_| cx.global_mut::<StandbyPlayer>().0.take())
+        .map(|sp| {
+            let s = store::settings_snapshot();
+            sp.update(cx, |p, _| {
+                p.quality = s.default_quality;
+                p.audio_only = s.audio_only;
+                p.speed = s.default_speed;
+                p.loop_video = s.loop_video;
+                p.volume = s.volume;
+            });
+            sp
+        })
+        .unwrap_or_else(|| cx.new(Player::new));
     let pool = cx.default_global::<PlayerPool>();
     pool.0.retain(|w| w.upgrade().is_some());
     pool.0.push(p.downgrade());
+    cx.defer(prewarm_standby);
     p
 }
 
@@ -201,6 +225,10 @@ pub fn save_and_shutdown_all(cx: &mut App) {
         .try_global::<PlayerPool>()
         .map(|pool| pool.0.iter().filter_map(|w| w.upgrade()).collect())
         .unwrap_or_default();
+    if let Some(sp) = cx.try_global::<StandbyPlayer>().and_then(|s| s.0.clone()) {
+        cx.global_mut::<StandbyPlayer>().0 = None;
+        players.push(sp);
+    }
     let active = player(cx);
     if !players.iter().any(|p| p.entity_id() == active.entity_id()) {
         players.push(active);
@@ -226,15 +254,7 @@ pub struct PlaybackSnapshot {
     pub queue_pos: Option<usize>,
 }
 
-/// Pre-warms libmpv on a background thread during startup so the UI thread never
-/// stalls when opening the app or clicking the first video.
-pub fn prewarm(cx: &mut App) {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static STARTED: AtomicBool = AtomicBool::new(false);
-    let pl = player(cx);
-    if pl.read(cx).is_live_or_loading() || STARTED.swap(true, Ordering::SeqCst) {
-        return;
-    }
+fn prewarm_entity(pl: Entity<Player>, cx: &mut App) {
     let s = store::settings_snapshot();
     let opts_owned = mpv_options(&s);
     cx.spawn(async move |cx| {
@@ -262,6 +282,41 @@ pub fn prewarm(cx: &mut App) {
         }
     })
     .detach();
+}
+
+/// Pre-warms libmpv on a background thread during startup so the UI thread never
+/// stalls when opening the app or clicking the first video.
+pub fn prewarm(cx: &mut App) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    let pl = player(cx);
+    if pl.read(cx).is_live_or_loading() || STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    prewarm_entity(pl, cx);
+}
+
+/// Keeps one idle standby `Player` pre-warmed while below `MAX_LIVE_ENGINES`.
+pub fn prewarm_standby(cx: &mut App) {
+    if cx.try_global::<StandbyPlayer>().is_some_and(|s| s.0.is_some()) {
+        return;
+    }
+    let live_count = cx
+        .try_global::<PlayerPool>()
+        .map(|pool| {
+            pool.0
+                .iter()
+                .filter_map(|w| w.upgrade())
+                .filter(|p| p.read(cx).is_live_or_loading())
+                .count()
+        })
+        .unwrap_or(0);
+    if live_count >= MAX_LIVE_ENGINES {
+        return;
+    }
+    let sp = cx.new(Player::new);
+    cx.set_global(StandbyPlayer(Some(sp.clone())));
+    prewarm_entity(sp, cx);
 }
 
 /// Demuxer limits (max bytes, back bytes, readahead secs): compact while parked in a background tab.
@@ -743,7 +798,7 @@ impl Player {
                 crate::api::web::report_progress(&v.id, dur, false);
             }
             cx.default_global::<crate::ui::cards::Watched>().0.insert(v.id.clone(), (dur, dur));
-            crate::ui::app::refresh_all_pages(cx);
+            cx.defer(crate::ui::app::refresh_all_pages);
         }
         if self.loop_video {
             self.seek_to(0.0);
@@ -774,7 +829,7 @@ impl Player {
                 cx.default_global::<crate::ui::cards::Watched>().0.insert(id, (t, self.duration));
             }
             if just_completed {
-                crate::ui::app::refresh_all_pages(cx);
+                cx.defer(crate::ui::app::refresh_all_pages);
             }
         }
         // SponsorBlock
@@ -1033,14 +1088,50 @@ impl Player {
             })
             .detach();
         }
+        if !self.background_mode {
+            cx.defer(prewarm_standby);
+        }
+        // Fast path: when both libmpv and StreamInfo are already hot in RAM
+        // (preloaded subscription video, hover prefetch, or prewarmed engine),
+        // queue `loadfile` synchronously without spawning a thread or waiting a tick.
+        if self.mpv.is_some() {
+            if let Some(info) = streams::cached(&id) {
+                if let Some(m) = &self.mpv {
+                    m.set_f64("volume", self.volume);
+                    m.set_flag("mute", self.muted || self.muted_by_sb);
+                    self.apply_buffer_mode();
+                }
+                let check_music_bg = self.apply_stream_info(Arc::new(info), &id, resume, explicit_speed, cx);
+                cx.notify();
+                if check_music_bg {
+                    let id_music = id.clone();
+                    cx.spawn(async move |this, cx| {
+                        if blocking(move || crate::api::innertube::is_music(&id_music).unwrap_or(false)).await {
+                            let _ = this.update(cx, |p, cx| {
+                                if p.load_serial == serial && !p.speed_touched {
+                                    p.set_speed_live(1.0);
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    })
+                    .detach();
+                }
+                return;
+            }
+        }
         // Resolve streams (and initialize libmpv off-thread in parallel when needed)
         // so the UI thread never stalls and background tabs pre-buffer seamlessly.
         let need_mpv = self.mpv.is_none();
         let bg_init = self.background_mode || start_paused;
+        let active_priority = !self.background_mode;
         let opts_owned = need_mpv.then(|| mpv_options_for(&s, bg_init));
         cx.spawn(async move |this, cx| {
             let id2 = id.clone();
-            let streams_fut = blocking(move || streams::get_streams(&id2));
+            let streams_fut = blocking(move || {
+                let _active = active_priority.then(streams::begin_active_load);
+                streams::get_streams(&id2)
+            });
             let mpv_fut = async move {
                 let Some(opts_owned) = opts_owned else { return None };
                 let (tx, rx) = futures::channel::mpsc::unbounded::<MpvEvent>();
@@ -1089,60 +1180,7 @@ impl Player {
                 }
                 match res {
                     Ok(info) => {
-                        let info = Arc::new(info);
-                        let known_music = info.is_music.or_else(|| crate::api::innertube::is_music_cached(&id));
-                        let music = known_music.unwrap_or_else(|| crate::api::innertube::looks_like_music(&info.title, &info.author));
-                        if p.duration <= 0.0 {
-                            p.duration = info.length_secs as f64;
-                        }
-                        if let Some(v) = p.video.as_mut() {
-                            if v.channel_id.is_none() && !info.channel_id.is_empty() {
-                                v.channel_id = Some(info.channel_id.clone());
-                            }
-                            if v.title.is_empty() {
-                                v.title = services::original_title_cached(&v.id)
-                                    .flatten()
-                                    .unwrap_or_else(|| info.title.clone());
-                            }
-                            if v.channel_name.is_empty() {
-                                v.channel_name = info.author.clone();
-                            }
-                        }
-                        if p.channel_id.is_none() && !info.channel_id.is_empty() {
-                            p.channel_id = Some(info.channel_id.clone());
-                        }
-                        p.storyboard = info.storyboard.clone();
-                        p.streams = Some(info.clone());
-                        // default caption
-                        let s = store::settings_snapshot();
-                        p.caption = if s.captions_enabled {
-                            p.streams.as_ref().and_then(|i| {
-                                i.captions
-                                    .iter()
-                                    .position(|c| c.lang.starts_with(&s.captions_lang))
-                            })
-                        } else {
-                            None
-                        };
-                        // music always starts at 1x; otherwise the channel's or the default speed
-                        // (a restored tab keeps the speed it had)
-                        let speed = explicit_speed.unwrap_or_else(|| {
-                            if music || info.is_live {
-                                return 1.0;
-                            }
-                            p.channel_id
-                                .as_deref()
-                                .filter(|_| s.remember_speed_per_channel)
-                                .and_then(store::channel_speed)
-                                .unwrap_or(s.default_speed)
-                        });
-                        p.speed = speed;
-                        check_music_bg = known_music.is_none()
-                            && explicit_speed.is_none()
-                            && !info.is_live
-                            && (speed - 1.0).abs() > 0.001;
-                        let keep_pause = p.paused;
-                        p.load_current(resume, keep_pause, cx);
+                        check_music_bg = p.apply_stream_info(Arc::new(info), &id, resume, explicit_speed, cx);
                     }
                     Err(e) => {
                         p.loading = false;
@@ -1167,6 +1205,71 @@ impl Player {
             }
         })
         .detach();
+    }
+
+    /// Applies resolved stream metadata, picks speed/captions, and starts loading in mpv.
+    /// Returns true if a background music-category check is still needed.
+    fn apply_stream_info(
+        &mut self,
+        info: Arc<StreamInfo>,
+        id: &str,
+        resume: Option<f64>,
+        explicit_speed: Option<f64>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let known_music = info.is_music.or_else(|| crate::api::innertube::is_music_cached(id));
+        let music = known_music.unwrap_or_else(|| crate::api::innertube::looks_like_music(&info.title, &info.author));
+        if self.duration <= 0.0 {
+            self.duration = info.length_secs as f64;
+        }
+        if let Some(v) = self.video.as_mut() {
+            if v.channel_id.is_none() && !info.channel_id.is_empty() {
+                v.channel_id = Some(info.channel_id.clone());
+            }
+            if v.title.is_empty() {
+                v.title = services::original_title_cached(&v.id)
+                    .flatten()
+                    .unwrap_or_else(|| info.title.clone());
+            }
+            if v.channel_name.is_empty() {
+                v.channel_name = info.author.clone();
+            }
+        }
+        if self.channel_id.is_none() && !info.channel_id.is_empty() {
+            self.channel_id = Some(info.channel_id.clone());
+        }
+        self.storyboard = info.storyboard.clone();
+        self.streams = Some(info.clone());
+        let s = store::settings_snapshot();
+        self.caption = if s.captions_enabled {
+            self.streams.as_ref().and_then(|i| {
+                i.captions
+                    .iter()
+                    .position(|c| c.lang.starts_with(&s.captions_lang))
+            })
+        } else {
+            None
+        };
+        // music always starts at 1x; otherwise the channel's or the default speed
+        // (a restored tab keeps the speed it had)
+        let speed = explicit_speed.unwrap_or_else(|| {
+            if music || info.is_live {
+                return 1.0;
+            }
+            self.channel_id
+                .as_deref()
+                .filter(|_| s.remember_speed_per_channel)
+                .and_then(store::channel_speed)
+                .unwrap_or(s.default_speed)
+        });
+        self.speed = speed;
+        let check_music_bg = known_music.is_none()
+            && explicit_speed.is_none()
+            && !info.is_live
+            && (speed - 1.0).abs() > 0.001;
+        let keep_pause = self.paused;
+        self.load_current(resume, keep_pause, cx);
+        check_music_bg
     }
 
     /// Fetches the current video's archived annotations (most videos have none).
@@ -1258,7 +1361,7 @@ impl Player {
         if info.hls_only && !info.is_live {
             // the proxy already picked one rendition: limit how much of its opening
             // segments libavformat reads before playback can start or resume
-            opts.push("demuxer-lavf-analyzeduration=0.8".into());
+            opts.push("demuxer-lavf-analyzeduration=0.5".into());
         }
         if !info.is_live {
             if let Some(t) = start.filter(|t| *t > 0.0) {
@@ -1569,15 +1672,26 @@ impl Player {
     }
 
     pub fn set_volume(&mut self, v: f64) {
+        self.set_volume_live(v);
+        self.save_volume();
+    }
+
+    /// Applies volume without writing settings.json/SQLite on every mouse move while dragging.
+    pub(super) fn set_volume_live(&mut self, v: f64) {
         let v = v.clamp(0.0, 150.0);
         self.volume = v;
+        if self.muted && v > 0.0 {
+            self.muted = false;
+        }
         if let Some(m) = &self.mpv {
             m.set_f64("volume", v);
-            if self.muted && v > 0.0 {
-                m.set_flag("mute", false);
-            }
+            m.set_flag("mute", self.muted || self.muted_by_sb);
         }
-        store::update_settings(|s| s.volume = v.min(100.0));
+    }
+
+    pub(super) fn save_volume(&self) {
+        let v = self.volume.min(100.0);
+        store::update_settings(|s| s.volume = v);
     }
 
     pub fn toggle_mute(&mut self) {
@@ -1670,9 +1784,9 @@ impl Player {
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         self.save_progress(true);
-        if let Some(v) = &self.video {
-            crate::api::web::report_stop(&v.id, self.time);
-            crate::ui::app::sync_tab_playback_paused(&v.id, self.time, cx);
+        let stop_sync = self.video.as_ref().map(|v| (v.id.clone(), self.time));
+        if let Some((vid, time)) = &stop_sync {
+            crate::api::web::report_stop(vid, *time);
         }
         self.load_serial += 1;
         if let Some(m) = &self.mpv {
@@ -1698,6 +1812,12 @@ impl Player {
         }
         for old in self.old_frames.drain(..) {
             cx.drop_image(old, None);
+        }
+        // Deferred: `stop` runs inside `Player::update`, and `sync_tab_playback_paused`
+        // persists tabs by reading `player(cx)`; running it synchronously panics in GPUI
+        // with a re-entrant entity lease and terminates the whole app.
+        if let Some((vid, time)) = stop_sync {
+            cx.defer(move |cx| crate::ui::app::sync_tab_playback_paused(&vid, time, cx));
         }
         cx.notify();
     }
@@ -1733,6 +1853,11 @@ pub fn apply_settings(cx: &mut App) {
     let active = player(cx);
     if !players.iter().any(|p| p.entity_id() == active.entity_id()) {
         players.push(active);
+    }
+    if let Some(sp) = cx.try_global::<StandbyPlayer>().and_then(|s| s.0.clone()) {
+        if !players.iter().any(|p| p.entity_id() == sp.entity_id()) {
+            players.push(sp);
+        }
     }
     for p in players {
         p.update(cx, |p, cx| p.apply_settings(cx));
@@ -1987,5 +2112,53 @@ mod seek_tests {
         assert_eq!(super::normalize_rotation(270), 270);
         assert_eq!(super::normalize_rotation(360), 0);
         assert_eq!(super::normalize_rotation(45), 0);
+    }
+
+    #[test]
+    fn stop_defers_tab_sync_and_volume_live_updates_mute_state() {
+        let platform = gpui_kit::platform::current_platform(true);
+        gpui_kit::Application::with_platform(platform).run(|cx| {
+            crate::store::init();
+            super::init(cx);
+            let pl = super::player(cx);
+
+            // Simulate clicking #mini-close while a video is active: updating Player and
+            // calling `stop` must NOT panic when deferred callbacks read `player(cx)`.
+            let deferred_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let ran2 = deferred_ran.clone();
+            pl.update(cx, |p, cx| {
+                p.video = Some(crate::api::types::VideoItem { id: "mini-stop-vid".into(), ..Default::default() });
+                p.time = 42.0;
+                p.paused = false;
+                p.muted = true;
+                p.muted_by_sb = true;
+                p.set_volume_live(80.0);
+                assert_eq!(p.volume, 80.0);
+                assert!(!p.muted, "raising volume unmutes user mute");
+                assert!(p.muted_by_sb, "SponsorBlock mute stays independent");
+                p.set_volume_live(200.0);
+                assert_eq!(p.volume, 150.0, "volume clamps at 150%");
+
+                p.stop(cx);
+                assert!(p.video.is_none());
+                assert!(p.paused);
+                // Replicating the exact read `persist_tabs` performs after `stop` returns:
+                cx.defer(move |cx| {
+                    assert!(super::player(cx).read(cx).video.is_none());
+                    ran2.store(true, std::sync::atomic::Ordering::SeqCst);
+                });
+            });
+            // `cx.defer` flushed when `pl.update` finished; quit once the event loop starts.
+            assert!(deferred_ran.load(std::sync::atomic::Ordering::SeqCst));
+            // Verify StandbyPlayer allocation and shutdown don't panic or leak.
+            let p2 = super::new_player(cx);
+            assert_ne!(p2.entity_id(), pl.entity_id());
+            crate::ui::pip::clear_if_closed(cx);
+            super::save_and_shutdown_all(cx);
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
     }
 }

@@ -180,6 +180,48 @@ mod link_tests {
         assert_eq!(active, 0);
         assert_eq!(tabs[0].route, Route::Subscriptions);
     }
+
+    #[test]
+    fn pause_matching_tabs_updates_parked_and_lazy_watch_tabs() {
+        use crate::api::types::VideoItem;
+        use crate::player::controller::PlaybackSnapshot;
+        let mk_tab = |id: u64, route: Route, playback: Option<PlaybackSnapshot>| super::Tab {
+            id,
+            route,
+            title: None,
+            page: None,
+            history: Vec::new(),
+            forward: Vec::new(),
+            playback,
+            search_query: String::new(),
+        };
+        let snap = PlaybackSnapshot {
+            video: VideoItem { id: "vid1".into(), title: "V1".into(), ..Default::default() },
+            time: 12.0,
+            duration: 300.0,
+            paused: false,
+            quality: 1080,
+            audio_track: None,
+            audio_only: false,
+            speed: 1.5,
+            queue: Vec::new(),
+            queue_pos: None,
+        };
+        let mut tabs = vec![
+            mk_tab(1, Route::Watch { id: "vid1".into(), playlist: None, start: None }, Some(snap)),
+            mk_tab(2, Route::Watch { id: "vid1".into(), playlist: None, start: None }, None),
+            mk_tab(3, Route::Watch { id: "vid2".into(), playlist: None, start: Some(5.0) }, None),
+            mk_tab(4, Route::Subscriptions, None),
+        ];
+
+        assert!(super::pause_matching_tabs(&mut tabs, "vid1", 95.5));
+        let p0 = tabs[0].playback.as_ref().expect("parked snapshot kept");
+        assert!(p0.paused, "stopping mini-player marks parked watch tab paused");
+        assert!((p0.time - 95.5).abs() < 0.001);
+        assert!(matches!(&tabs[1].route, Route::Watch { start: Some(s), .. } if (*s - 95.5).abs() < 0.001));
+        assert!(matches!(&tabs[2].route, Route::Watch { start: Some(s), .. } if (*s - 5.0).abs() < 0.001));
+        assert!(!super::pause_matching_tabs(&mut tabs, "missing", 30.0));
+    }
 }
 
 pub fn navigate(route: Route, window: &mut Window, cx: &mut App) {
@@ -245,24 +287,36 @@ pub fn set_tab_title_for_page(page_id: EntityId, title: String, cx: &mut App) {
     }
 }
 
+fn pause_matching_tabs(tabs: &mut [Tab], video_id: &str, time: f64) -> bool {
+    let mut changed = false;
+    for t in tabs {
+        if let Route::Watch { id, start, .. } = &mut t.route {
+            if id == video_id {
+                if let Some(snap) = t.playback.as_mut() {
+                    snap.time = time;
+                    snap.paused = true;
+                    changed = true;
+                } else if time > 1.0 {
+                    *start = Some(time);
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
 /// Syncs any Watch tab matching `video_id` after playback is explicitly stopped
 /// (e.g. closing the mini-player), so returning to that tab doesn't rewind or auto-resume.
 pub fn sync_tab_playback_paused(video_id: &str, time: f64, cx: &mut App) {
     if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
         app.update(cx, |a, cx| {
-            let mut changed = false;
-            for t in &mut a.tabs {
-                if matches!(&t.route, Route::Watch { id, .. } if id == video_id) {
-                    if let Some(snap) = t.playback.as_mut() {
-                        snap.time = time;
-                        snap.paused = true;
-                        changed = true;
-                    }
-                }
-            }
-            if changed {
+            a.mini_drag = None;
+            a.mini_dragged = false;
+            if pause_matching_tabs(&mut a.tabs, video_id, time) {
                 a.persist_tabs(cx);
             }
+            cx.notify();
         });
     }
 }
@@ -1490,10 +1544,14 @@ impl AppView {
         let old_page = std::mem::replace(&mut self.page, page);
         // Don't keep stale watch pages in history for the same video
         self.history.push((old_route, old_page, old_title));
+        let active_pl = player(cx).entity_id();
         if self.history.len() > 40 {
-            self.history.remove(0);
+            let (_, dropped, _) = self.history.remove(0);
+            release_page(dropped, active_pl, cx);
         }
-        self.forward.clear();
+        for (_, dropped, _) in self.forward.drain(..) {
+            release_page(dropped, active_pl, cx);
+        }
         if let Some(cur) = self.tabs.get_mut(self.active_tab) {
             cur.route = self.route.clone();
             cur.page = None;
@@ -1689,7 +1747,8 @@ impl AppView {
             let to = if index + 1 < self.tabs.len() { index + 1 } else { index - 1 };
             self.switch_tab(to, window, cx);
         }
-        self.tabs.remove(index);
+        let removed = self.tabs.remove(index);
+        release_tab(removed, player(cx).entity_id(), cx);
         if index < self.active_tab {
             self.active_tab -= 1;
         }
@@ -1739,7 +1798,16 @@ impl AppView {
             self.switch_tab(keep_index, window, cx);
         }
         let keep_id = self.tabs[self.active_tab].id;
-        self.tabs.retain(|t| t.id == keep_id);
+        let active_pl = player(cx).entity_id();
+        let mut kept = Vec::with_capacity(1);
+        for t in self.tabs.drain(..) {
+            if t.id == keep_id {
+                kept.push(t);
+            } else {
+                release_tab(t, active_pl, cx);
+            }
+        }
+        self.tabs = kept;
         self.active_tab = 0;
         self.persist_tabs(cx);
         cx.notify();
@@ -1752,7 +1820,10 @@ impl AppView {
         if self.active_tab > index {
             self.switch_tab(index, window, cx);
         }
-        self.tabs.truncate(index + 1);
+        let active_pl = player(cx).entity_id();
+        for dropped in self.tabs.drain(index + 1..) {
+            release_tab(dropped, active_pl, cx);
+        }
         self.persist_tabs(cx);
         cx.notify();
     }
@@ -2162,6 +2233,9 @@ impl AppView {
     /// Reloads the current page (the watch page keeps the player going).
     pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.set_global(OpenMenu(None));
+        if let Ok(watch) = self.page.clone().downcast::<WatchPage>() {
+            watch.update(cx, |w, _| w.deactivate());
+        }
         if let Route::Watch { id, playlist, .. } = self.route.clone() {
             let t = player(cx).read(cx).time;
             self.route = Route::Watch { id, playlist, start: Some(t) };
@@ -3160,7 +3234,16 @@ impl AppView {
                             if std::mem::take(&mut this.mini_dragged) {
                                 return;
                             }
-                            this.go(Route::Watch { id: id.clone(), playlist: None, start: None }, window, cx)
+                            let idx = this.tabs.iter().enumerate().position(|(i, t)| {
+                                let r = if i == this.active_tab { &this.route } else { &t.route };
+                                matches!(r, Route::Watch { id: tid, .. } if tid == &id)
+                                    || t.playback.as_ref().is_some_and(|s| s.video.id == id)
+                            });
+                            if let Some(idx) = idx.filter(|&i| i != this.active_tab) {
+                                this.switch_tab(idx, window, cx);
+                            } else {
+                                this.go(Route::Watch { id: id.clone(), playlist: None, start: None }, window, cx);
+                            }
                         }))
                         .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).truncate().child(
                             crate::api::services::original_title_cached(&video.id)
@@ -3170,9 +3253,9 @@ impl AppView {
                         .child(div().text_xs().text_color(p.text2).truncate().child(video.channel_name.clone())),
                 )
                 // resize from the top and left edges (the player is anchored bottom-right);
-                // thin strips, so the player's own buttons stay clickable
+                // keep the top-right close button clear so closing never starts a resize drag
                 // deferred: above the video, which `Shell` draws over this view
-                .child(deferred(div().id("mini-resize-top").absolute().top_0().left_0().right_0().h(px(6.)).cursor(CursorStyle::ResizeUpDown).on_mouse_down(MouseButton::Left, start(true))))
+                .child(deferred(div().id("mini-resize-top").absolute().top_0().left(px(12.)).right(px(36.)).h(px(6.)).cursor(CursorStyle::ResizeUpDown).on_mouse_down(MouseButton::Left, start(true))))
                 .child(deferred(div().id("mini-resize-left").absolute().top_0().left_0().bottom_0().w(px(6.)).cursor(CursorStyle::ResizeLeftRight).on_mouse_down(MouseButton::Left, start(true))))
                 .child(deferred(div().id("mini-resize-corner").absolute().top_0().left_0().size(px(12.)).cursor(CursorStyle::ResizeUpLeftDownRight).on_mouse_down(MouseButton::Left, start(true))))
                 .into_any_element(),
@@ -3789,6 +3872,10 @@ impl Render for AppView {
                 let vp = window.viewport_size();
                 self.mini_geom = clamp_mini(self.mini_geom, vp.width.into(), vp.height.into());
             }
+            if mini_video(player(cx).read(cx)).is_none() {
+                self.mini_drag = None;
+                self.mini_dragged = false;
+            }
             // deferred: drawn above the players, which `Shell` draws over this view
             root = root.children(self.render_mini_player(cx)).children(self.render_mini_drag(cx).map(deferred));
             root = root.children(self.render_drawer(cx).map(deferred));
@@ -3962,8 +4049,28 @@ pub fn refresh_all_pages(cx: &mut App) {
     for id in ids {
         cx.notify(id);
     }
-    app.update(cx, |_, cx| cx.notify());
+    cx.notify(app.entity_id());
     cx.refresh_windows();
+}
+
+/// Deactivates and shuts down any inactive `WatchPage` inside a discarded view so
+/// its libmpv engine and GPU atlas frames are freed cleanly instead of leaked.
+fn release_page(view: AnyView, active_player_id: EntityId, cx: &mut App) {
+    if let Ok(watch) = view.downcast::<WatchPage>() {
+        watch.update(cx, |w, cx| w.shutdown_if_inactive(active_player_id, cx));
+    }
+}
+
+fn release_tab(tab: Tab, active_player_id: EntityId, cx: &mut App) {
+    if let Some(p) = tab.page {
+        release_page(p, active_player_id, cx);
+    }
+    for (_, p, _) in tab.history {
+        release_page(p, active_player_id, cx);
+    }
+    for (_, p, _) in tab.forward {
+        release_page(p, active_player_id, cx);
+    }
 }
 
 fn load_saved_tabs() -> (Vec<Tab>, usize, u64) {

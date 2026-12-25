@@ -37,6 +37,7 @@ impl FeedPage {
             loading_more: false,
         };
         s.load_cached();
+        s.preload_top(600, cx);
         let stale = s.last_updated.map(|t| crate::api::json::now() - t > 30 * 60).unwrap_or(true);
         if crate::api::auth::signed_in() || (stale && !store::subscriptions().is_empty()) {
             s.refresh(cx);
@@ -65,6 +66,25 @@ impl FeedPage {
         let (v, at) = if self.account() { crate::feed::cached_account_feed() } else { crate::feed::cached_feed(f.as_deref()) };
         self.videos = v;
         self.last_updated = at;
+    }
+
+    /// Preloads streams and opening segments of the top unwatched videos in this
+    /// subscription feed so clicking them starts instantaneously.
+    fn preload_top(&self, delay_ms: u64, cx: &mut Context<Self>) {
+        let s = store::settings_snapshot();
+        let ids = crate::feed::select_preload_candidates(&self.videos, &s, |id| is_fully_watched(id, cx), 6);
+        if ids.is_empty() {
+            return;
+        }
+        if delay_ms == 0 {
+            crate::api::streams::preload_subscriptions(ids);
+        } else {
+            cx.spawn(async move |_, cx| {
+                cx.background_executor().timer(std::time::Duration::from_millis(delay_ms)).await;
+                crate::api::streams::preload_subscriptions(ids);
+            })
+            .detach();
+        }
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -117,6 +137,7 @@ impl FeedPage {
                 this.cont = res.2;
                 this.videos = res.0;
                 this.last_updated = Some(crate::api::json::now());
+                this.preload_top(0, cx);
                 if res.1 > 0 {
                     toast(cx, format!("{} channels could not be refreshed", res.1));
                 }
@@ -184,6 +205,7 @@ impl Render for FeedPage {
         let mut bar = div().flex().items_center().gap_2().flex_wrap().child(chip("pf-all", "All channels", self.profile.is_none(), cx).on_click(cx.listener(|t, _, _, cx| {
             t.profile = None;
             t.load_cached();
+            t.preload_top(0, cx);
             cx.notify();
         })));
         for pr in profiles.iter() {
@@ -191,6 +213,7 @@ impl Render for FeedPage {
             bar = bar.child(chip(SharedString::from(format!("pf-{id}")), pr.name.clone(), self.profile == Some(id), cx).on_click(cx.listener(move |t, _, _, cx| {
                 t.profile = Some(id);
                 t.load_cached();
+                t.preload_top(0, cx);
                 cx.notify();
             })));
         }

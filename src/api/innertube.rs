@@ -273,6 +273,17 @@ pub fn is_music_cached(video_id: &str) -> Option<bool> {
     music_cache().lock().get(video_id).copied()
 }
 
+pub fn seed_is_music(video_id: &str, music: bool) {
+    if video_id.is_empty() {
+        return;
+    }
+    let mut seen = music_cache().lock();
+    if seen.len() > 2000 {
+        seen.clear();
+    }
+    seen.insert(video_id.to_string(), music);
+}
+
 /// Whether YouTube files this video under Music (`microformat.playerMicroformatRenderer.category`).
 /// Cached per video id for the session so back/forward or replay hits memory.
 pub fn is_music(video_id: &str) -> Result<bool> {
@@ -1082,7 +1093,7 @@ pub fn watch_next(video_id: &str, playlist_id: Option<&str>) -> Result<WatchInfo
             }
         }
         // macro markers may include "key moments" duplicates; keep unique sorted
-        chapters.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap());
+        chapters.sort_by(|a, b| a.start.total_cmp(&b.start));
         chapters.dedup_by(|a, b| a.start == b.start);
     }
     if chapters.is_empty() {
@@ -1131,9 +1142,11 @@ pub fn chapters_from_description(desc: &str) -> Vec<Chapter> {
         let mut ts_end = None;
         for (i, w) in line.split_whitespace().enumerate() {
             let w2 = w.trim_matches(|c: char| c == '(' || c == ')' || c == '[' || c == ']' || c == '-');
-            if w2.contains(':') && parse_duration(w2).is_some() {
-                ts_end = Some((i, parse_duration(w2).unwrap()));
-                break;
+            if w2.contains(':') {
+                if let Some(secs) = parse_duration(w2) {
+                    ts_end = Some((i, secs));
+                    break;
+                }
             }
             if i > 1 {
                 break;

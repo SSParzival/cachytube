@@ -107,6 +107,8 @@ fn main() {
             })
             .detach();
             cx.on_window_closed(|cx, _| {
+                // clear stale PiP handle if the PiP window itself was closed via the WM
+                ui::pip::clear_if_closed(cx);
                 // the picture-in-picture window alone doesn't keep the app running
                 let pip = ui::pip::handle(cx);
                 if cx.windows().iter().all(|w| Some(*w) == pip) {

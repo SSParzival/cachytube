@@ -198,6 +198,15 @@ impl WatchPage {
         }
     }
 
+    /// Releases this page's libmpv engine and GPU frames when its tab/history entry is
+    /// discarded, unless its player is still driving active/mini-player playback.
+    pub fn shutdown_if_inactive(&mut self, active_player_id: EntityId, cx: &mut Context<Self>) {
+        self.deactivate();
+        if self.player.entity_id() != active_player_id {
+            self.player.update(cx, |p, cx| p.shutdown(cx));
+        }
+    }
+
     /// Re-activates an already-built WatchPage when switching back to its tab,
     /// keeping scroll offset, comments, replies and UI state. Its own player takes
     /// over where it was parked; only if that player moved on to another video (queue)

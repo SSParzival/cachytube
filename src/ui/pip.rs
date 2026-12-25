@@ -63,6 +63,16 @@ pub fn handle(cx: &App) -> Option<AnyWindowHandle> {
     cx.try_global::<PipWindow>().and_then(|p| p.0.as_ref().map(|(h, _, _)| *h))
 }
 
+/// Clears the PiP global if its window was closed externally (e.g. Alt+F4 or WM close),
+/// so `handle(cx)` never stays stale after the PiP window is gone.
+pub fn clear_if_closed(cx: &mut App) {
+    if let Some(h) = handle(cx) {
+        if !cx.windows().contains(&h) {
+            cx.set_global(PipWindow(None));
+        }
+    }
+}
+
 /// The main app window: any open window that isn't the picture-in-picture one.
 /// Works while the app is minimized or behind another app, when `cx.active_window()` is `None`.
 pub fn main_window(cx: &App) -> Option<AnyWindowHandle> {
